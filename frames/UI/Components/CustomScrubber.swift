@@ -3,12 +3,16 @@ import SwiftUI
 public struct CustomScrubber: View {
     @Bindable var engine: VideoPlayerEngine
 
+    @FocusState private var hasKeyboardFocus: Bool
+    private let onFocusChange: (Bool) -> Void
+
     @State private var scrubProgress: Double?
     @State private var wasPlayingBeforeScrub = false
     @State private var scrubGeneration: UInt?
 
-    public init(engine: VideoPlayerEngine) {
+    public init(engine: VideoPlayerEngine, onFocusChange: @escaping (Bool) -> Void = { _ in }) {
         self.engine = engine
+        self.onFocusChange = onFocusChange
     }
 
     public var body: some View {
@@ -51,6 +55,17 @@ public struct CustomScrubber: View {
                 }
             }
         )
+        .focused($hasKeyboardFocus)
+        .onChange(of: hasKeyboardFocus) { _, focused in
+            engine.timelineHasKeyboardFocus = focused
+            onFocusChange(focused)
+        }
+        .onDisappear {
+            if hasKeyboardFocus {
+                engine.timelineHasKeyboardFocus = false
+                onFocusChange(false)
+            }
+        }
         .pointingHand()
         .controlSize(.small)
         .disabled(!canSeek)

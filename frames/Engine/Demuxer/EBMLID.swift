@@ -89,6 +89,22 @@ nonisolated public enum EBMLID: UInt64, Sendable {
     case cueClusterPosition = 0xF1
     case cueBlockNumber = 0x5378
 
+    // MARK: - Chapters (RFC 9559 §5.1.7)
+    case chapters = 0x1043A770
+    case editionEntry = 0x45B9
+    case editionFlagHidden = 0x45BD
+    case editionFlagDefault = 0x45DB
+    case editionFlagOrdered = 0x45DD
+    case chapterAtom = 0xB6
+    case chapterTimeStart = 0x91
+    case chapterFlagHidden = 0x98
+    case chapterFlagEnabled = 0x4598
+    case chapterSegmentUUID = 0x6E67
+    case chapterDisplay = 0x80
+    case chapString = 0x85
+    case chapLanguage = 0x437C
+    case chapLanguageBCP47 = 0x437D
+
     // MARK: - Clusters & Blocks
     case cluster = 0x1F43B675
     case timestamp = 0xE7 // Cluster timestamp
@@ -105,7 +121,8 @@ nonisolated public enum EBMLID: UInt64, Sendable {
         switch self {
         case .ebml, .segment, .seekHead, .seek, .info, .tracks, .trackEntry,
              .video, .audio, .colour, .masteringMetadata, .cues, .cuePoint,
-             .cueTrackPositions, .cluster, .blockGroup:
+             .cueTrackPositions, .chapters, .editionEntry, .chapterAtom, .chapterDisplay,
+             .cluster, .blockGroup:
             return true
         default:
             return false

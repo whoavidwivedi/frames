@@ -120,9 +120,13 @@ public struct LiquidGlassHUD: View {
     @State private var windowManager = WindowManager.shared
     @State private var showVolumePopover = false
     @State private var hoveredButton: String? = nil
+    @FocusState private var focusedControl: String?
+    @State private var timelineFocused = false
+    private let onVisibilityRequired: (Bool) -> Void
 
-    public init(engine: VideoPlayerEngine) {
+    public init(engine: VideoPlayerEngine, onVisibilityRequired: @escaping (Bool) -> Void = { _ in }) {
         self.engine = engine
+        self.onVisibilityRequired = onVisibilityRequired
     }
 
     public var body: some View {
@@ -140,8 +144,10 @@ public struct LiquidGlassHUD: View {
             }
 
             VStack(spacing: 8) {
-                PlaybackTimelineRow(engine: engine)
-                    .tint(.white)
+                PlaybackTimelineRow(engine: engine) { focused in
+                    timelineFocused = focused
+                }
+                .tint(.white)
 
                 ViewThatFits(in: .horizontal) {
                     transportRow(compact: false)
@@ -162,6 +168,9 @@ public struct LiquidGlassHUD: View {
         }
         .frame(maxWidth: .infinity)
         .environment(\.colorScheme, .dark)
+        .onChange(of: showVolumePopover || focusedControl != nil || timelineFocused) { _, required in
+            onVisibilityRequired(required)
+        }
     }
 
     private func transportRow(compact: Bool) -> some View {
@@ -197,6 +206,7 @@ public struct LiquidGlassHUD: View {
         .fixedSize()
         .help("Audio and subtitle tracks")
         .accessibilityLabel("Audio and subtitle tracks")
+        .focused($focusedControl, equals: "tracks")
     }
 
     private var compactOptions: some View {
@@ -207,6 +217,7 @@ public struct LiquidGlassHUD: View {
             Button(pictureInPictureTitle) {
                 PictureInPictureManager.shared.toggle(engine: engine)
             }
+            .disabled(!PictureInPictureManager.shared.canToggle(for: engine))
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -215,12 +226,18 @@ public struct LiquidGlassHUD: View {
         .fixedSize()
         .help("More playback controls")
         .accessibilityLabel("More playback controls")
+        .focused($focusedControl, equals: "options")
     }
 
     @ViewBuilder
     private var trackActions: some View {
         Button("Audio Tracks…") { toggleInspector(.audio) }
         Button("Subtitles…") { toggleInspector(.subtitles) }
+        if !engine.chapters.isEmpty {
+            Menu("Chapters") {
+                ChapterCommands(engine: engine)
+            }
+        }
     }
 
     private var pictureInPictureTitle: String {
@@ -236,6 +253,7 @@ public struct LiquidGlassHUD: View {
         ) {
             PictureInPictureManager.shared.toggle(engine: engine)
         }
+        .disabled(!PictureInPictureManager.shared.canToggle(for: engine))
     }
 
     private var fullscreenButton: some View {
@@ -324,6 +342,7 @@ public struct LiquidGlassHUD: View {
         .pointingHand()
         .accessibilityLabel(engine.isPlaying ? "Pause" : (engine.hasEnded ? "Replay" : "Play"))
         .accessibilityHint("Toggles video playback")
+        .focused($focusedControl, equals: "play")
         .help(engine.isPlaying ? "Pause (Space)" : (engine.hasEnded ? "Replay (Space)" : "Play (Space)"))
         .onHover { h in
             hoveredButton = h ? "play" : nil
@@ -360,6 +379,7 @@ public struct LiquidGlassHUD: View {
         .help(help)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityValue ?? "")
+        .focused($focusedControl, equals: id)
         .onHover { h in
             hoveredButton = h ? id : nil
         }
@@ -389,6 +409,7 @@ public struct LiquidGlassHUD: View {
         .pointingHand()
         .help(isOpen ? "Close Speed Settings" : "Playback Speed")
         .accessibilityLabel("Playback speed")
+        .focused($focusedControl, equals: "speed")
         .accessibilityValue(Self.formatRate(engine.playbackRate))
         .onHover { h in
             hoveredButton = h ? "speed" : nil
@@ -421,6 +442,7 @@ public struct LiquidGlassHUD: View {
         .buttonStyle(FramesPressStyle())
         .pointingHand()
         .accessibilityLabel(isNarrow ? "Volume controls" : (engine.isMuted ? "Unmute" : "Mute"))
+        .focused($focusedControl, equals: isNarrow ? "volume-compact" : "mute")
         .accessibilityValue("\(engine.isMuted ? 0 : Int(engine.volume * 100))%")
         .help(isNarrow ? "Volume Slider" : (engine.isMuted ? "Unmute (M)" : "Mute (M)"))
         .onHover { h in
@@ -459,9 +481,11 @@ public struct LiquidGlassHUD: View {
 /// instead of re-evaluating the whole dock (materials, shadows, every transport button) 20×/s.
 public struct PlaybackTimelineRow: View {
     @Bindable var engine: VideoPlayerEngine
+    private let onFocusChange: (Bool) -> Void
 
-    public init(engine: VideoPlayerEngine) {
+    public init(engine: VideoPlayerEngine, onFocusChange: @escaping (Bool) -> Void = { _ in }) {
         self.engine = engine
+        self.onFocusChange = onFocusChange
     }
 
     public var body: some View {
@@ -472,7 +496,7 @@ public struct PlaybackTimelineRow: View {
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(ShadcnTheme.foreground)
 
-            CustomScrubber(engine: engine)
+            CustomScrubber(engine: engine, onFocusChange: onFocusChange)
                 .frame(height: 20)
                 .pointingHand()
 
@@ -748,6 +772,19 @@ public struct TimeReadout: View {
                 return
             }
             isVisible = false
+        }
+    }
+}
+
+
+struct ChapterCommands: View {
+    let engine: VideoPlayerEngine
+
+    var body: some View {
+        ForEach(engine.chapters) { chapter in
+            Button(chapter.title) {
+                engine.seek(to: chapter.startTime, exact: true)
+            }
         }
     }
 }

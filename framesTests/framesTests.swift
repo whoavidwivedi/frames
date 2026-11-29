@@ -22,6 +22,76 @@ final class FramesTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testFocusedTimelineReceivesArrowKeys() throws {
+        let library = LibraryManager.shared
+        let originalCategory = library.selectedCategory
+        library.selectedCategory = .allVideos
+        defer { library.selectedCategory = originalCategory }
+
+        let engine = VideoPlayerEngine()
+        engine.loadMedia(from: try XCTUnwrap(resolveTestMediaURL()), autoPlay: false)
+        defer { engine.unloadMedia() }
+        engine.timelineHasKeyboardFocus = true
+
+        let rightArrow = String(try XCTUnwrap(UnicodeScalar(NSRightArrowFunctionKey)))
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: rightArrow, charactersIgnoringModifiers: rightArrow,
+            isARepeat: false, keyCode: 124
+        ))
+        XCTAssertTrue(KeyboardHandler.handleKeyEvent(event, engine: engine) === event)
+    }
+
+    func testEscapeDismissesPlaybackInspectorBeforeLeavingMovie() throws {
+        let library = LibraryManager.shared
+        let originalCategory = library.selectedCategory
+        library.selectedCategory = .allVideos
+        defer { library.selectedCategory = originalCategory }
+
+        let engine = VideoPlayerEngine()
+        let movie = try XCTUnwrap(resolveTestMediaURL())
+        engine.loadMedia(from: movie, autoPlay: false)
+        defer { engine.unloadMedia() }
+        engine.activeInspectorSheet = .subtitles
+
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false, keyCode: 53
+        ))
+        XCTAssertNil(KeyboardHandler.handleKeyEvent(event, engine: engine))
+        XCTAssertNil(engine.activeInspectorSheet)
+        XCTAssertEqual(engine.currentURL, movie)
+    }
+
+    func testSpacePassesThroughSettingsAndUnloadedPlayer() throws {
+        let library = LibraryManager.shared
+        let originalCategory = library.selectedCategory
+        defer { library.selectedCategory = originalCategory }
+
+        let engine = VideoPlayerEngine()
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+            isARepeat: false, keyCode: 49
+        ))
+
+        library.selectedCategory = .allVideos
+        XCTAssertTrue(KeyboardHandler.handleKeyEvent(event, engine: engine) === event)
+
+        let movie = try XCTUnwrap(resolveTestMediaURL())
+        engine.loadMedia(from: movie, autoPlay: false)
+        defer { engine.unloadMedia() }
+        XCTAssertEqual(engine.currentURL, movie)
+
+        library.selectedCategory = .settings
+        XCTAssertFalse(KeyboardHandler.acceptsPlaybackCommands)
+        XCTAssertTrue(KeyboardHandler.handleKeyEvent(event, engine: engine) === event)
+
+        library.selectedCategory = .allVideos
+        XCTAssertTrue(KeyboardHandler.acceptsPlaybackCommands)
+    }
+
     func testFileOpenQueueKeepsOrderAndRejectsStaleDrop() {
         let queue = FileOpenQueue()
         let first = URL(fileURLWithPath: "/tmp/first.mp4")
@@ -102,6 +172,59 @@ final class FramesTests: XCTestCase {
         XCTAssertFalse(engine.isPlaying)
     }
 
+    func testQuickTimeChaptersLoadAndSeekOnNativePlayer() async throws {
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/chapters.mov")
+        engine.loadMedia(from: fixture, autoPlay: false)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while engine.chapters.isEmpty, engine.playbackError == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertTrue(engine.nativePipeline.demuxedSubtitleTracks.isEmpty)
+        XCTAssertEqual(engine.chapters.map(\.title), ["Opening", "Second chapter"])
+        let chapter = try XCTUnwrap(engine.chapters.last)
+        XCTAssertEqual(chapter.startTime, 1)
+        engine.seek(to: chapter.startTime, exact: true)
+        XCTAssertEqual(engine.nativePipeline.currentTime, 1, accuracy: 0.05)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testQuickTimeChaptersLoadAndSeekOnSystemPlayer() async throws {
+        let key = "FRAMES_EXPERIMENT_SYSTEM_PLAYER"
+        let previous = ProcessInfo.processInfo.environment[key]
+        setenv(key, "1", 1)
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/chapters.mov")
+        engine.loadMedia(from: fixture, autoPlay: false)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while (engine.chapters.isEmpty || engine.player.currentItem?.status != .readyToPlay),
+              engine.playbackError == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.chapters.map(\.title), ["Opening", "Second chapter"])
+        XCTAssertEqual(engine.chapters.map(\.startTime), [0, 1])
+        engine.seek(to: try XCTUnwrap(engine.chapters.last).startTime, exact: true)
+        let seekDeadline = clock.now + .seconds(2)
+        while abs(engine.player.currentTime().seconds - 1) > 0.05, clock.now < seekDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.player.currentTime().seconds, 1, accuracy: 0.05)
+        XCTAssertFalse(engine.isPlaying)
+        engine.unloadMedia()
+        XCTAssertTrue(engine.chapters.isEmpty)
+    }
+
     func testISOSystemPlayerExperimentPreservesPausedResume() async throws {
         let key = "FRAMES_EXPERIMENT_SYSTEM_PLAYER"
         let previous = ProcessInfo.processInfo.environment[key]
@@ -180,6 +303,46 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(cue.startTime, 1.25, accuracy: 0.001)
         XCTAssertEqual(cue.endTime, 2.50, accuracy: 0.001)
         XCTAssertEqual(cue.text, "Hello, Mac!\nSecond line")
+    }
+
+    func testAudioOnlyM4AUsesSystemPlayerWithoutMetal() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buffer.frameLength = 4_800
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for frame in 0..<Int(buffer.frameLength) { samples[frame] = 0 }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 1
+            ])
+            try file.write(from: buffer)
+        }
+        let audiobook = url.deletingPathExtension().appendingPathExtension("m4b")
+        try FileManager.default.copyItem(at: url, to: audiobook)
+        defer { try? FileManager.default.removeItem(at: audiobook) }
+        for mediaURL in [url, audiobook] {
+            XCTAssertTrue(MediaSupport.accepts(mediaURL))
+            engine.loadMedia(from: mediaURL, autoPlay: false)
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(5)
+            while engine.player.currentItem?.status != .readyToPlay, engine.playbackError == nil, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(engine.playbackError)
+            XCTAssertEqual(engine.player.currentItem?.status, .readyToPlay)
+            XCTAssertTrue(engine.isAudioOnly)
+            XCTAssertFalse(engine.isNativePipelineActive)
+            XCTAssertNil(engine.nativePipeline.renderer)
+        }
     }
 
     func testAudioOnlyFileLoadsThroughSystemPlayer() async throws {
@@ -265,6 +428,94 @@ final class FramesTests: XCTestCase {
         }
         XCTAssertGreaterThan(engine.duration, 0)
         XCTAssertTrue(engine.isPlaying)
+    }
+
+    func testDirectRendererDisplaysNewestFrameAfterBackpressure() async throws {
+        func frame(luma: UInt8) throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+            XCTAssertEqual(CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                               attributes, &buffer), kCVReturnSuccess)
+            let result = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(result, [])
+            defer { CVPixelBufferUnlockBaseAddress(result, []) }
+            for plane in 0..<2 {
+                let address = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(result, plane))
+                let byteCount = CVPixelBufferGetBytesPerRowOfPlane(result, plane) *
+                    CVPixelBufferGetHeightOfPlane(result, plane)
+                memset(address, Int32(plane == 0 ? luma : 128), byteCount)
+            }
+            return result
+        }
+
+        let settings = SettingsManager.shared
+        let previousEngine = settings.videoPresentationEngine
+        settings.videoPresentationEngine = .directHardwareScanout
+        defer { settings.videoPresentationEngine = previousEngine }
+
+        let canvas = NativeMetalView(renderer: try XCTUnwrap(MetalVideoRenderer()), usesPlainSystemLayer: true)
+        let layer = try XCTUnwrap(canvas.sampleBufferDisplayLayer)
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 200, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = canvas
+        window.center()
+        window.orderFrontRegardless()
+        defer { window.close() }
+
+        let visibilityDeadline = ContinuousClock.now + .seconds(1)
+        while !canvas.isVideoPresentationVisible && ContinuousClock.now < visibilityDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try XCTSkipUnless(canvas.isVideoPresentationVisible, "This test requires a visible macOS window.")
+
+        canvas.setPlaybackState(isPlaying: true, frameRate: 30)
+        canvas.presentDirectHardwareBuffer(try frame(luma: 32))
+        canvas.presentDirectHardwareBuffer(try frame(luma: 192))
+        canvas.setPlaybackState(isPlaying: false, frameRate: 30)
+
+        func displayedLuma() -> UInt8? {
+            guard let buffer = layer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            return CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.load(as: UInt8.self)
+        }
+
+        func waitForLuma(_ luma: UInt8) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while displayedLuma() != luma && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(displayedLuma(), luma)
+        }
+
+        try await waitForLuma(192)
+
+    }
+
+    func testTimedSamplePreservesPTSWithoutImmediateDisplay() throws {
+        var pixelBuffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &pixelBuffer),
+                       kCVReturnSuccess)
+        let frame = try XCTUnwrap(pixelBuffer)
+        XCTAssertNil(SampleBufferFactory.makeSampleBuffer(from: frame, displayImmediately: false))
+        CVBufferSetAttachment(frame, "FramesPTS" as CFString, NSNumber(value: Double.infinity), .shouldPropagate)
+        XCTAssertNil(SampleBufferFactory.makeSampleBuffer(from: frame, displayImmediately: false))
+
+        let pts = CMTime(value: -1001, timescale: 24_000)
+        let duration = CMTime(value: 1001, timescale: 24_000)
+        let sample = try XCTUnwrap(SampleBufferFactory.makeSampleBuffer(
+            from: frame, presentationTimeStamp: pts, duration: duration, displayImmediately: false
+        ))
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(sample), pts)
+        XCTAssertEqual(CMSampleBufferGetDuration(sample), duration)
+        XCTAssertNil(CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false))
+
+        CVBufferSetAttachment(frame, "FramesPTS" as CFString, NSNumber(value: 1.25), .shouldPropagate)
+        let inferred = try XCTUnwrap(SampleBufferFactory.makeSampleBuffer(from: frame, displayImmediately: false))
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(inferred).seconds, 1.25)
+        XCTAssertFalse(CMSampleBufferGetDuration(inferred).isValid)
+        XCTAssertNotNil(SampleBufferFactory.makeSampleBuffer(from: frame))
     }
 
     func testPresentationFormatReuseTracksPixelBufferMetadata() throws {
@@ -763,6 +1014,31 @@ final class FramesTests: XCTestCase {
         XCTAssertLessThan(packetCount, 500)
     }
 
+    func testNativePlaybackClockAdvancesWithoutRequestingVideoFrames() async throws {
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let movie = try XCTUnwrap(resolveTestMediaURL())
+        let loaded = await pipeline.load(url: movie)
+        XCTAssertTrue(loaded)
+
+        var reportedTimes: [Double] = []
+        pipeline.onTimeUpdate = { reportedTimes.append($0) }
+        pipeline.play()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while reportedTimes.count < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(reportedTimes.count, 2)
+        XCTAssertGreaterThan(reportedTimes.last ?? 0, reportedTimes.first ?? 0)
+
+        pipeline.pause()
+        let countAtPause = reportedTimes.count
+        let timeAtPause = pipeline.currentTime
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(reportedTimes.count, countAtPause)
+        XCTAssertEqual(pipeline.currentTime, timeAtPause)
+    }
+
     func testNativePlaybackDrainsAudioAfterLastPictureWithSpeedChange() async throws {
         try await verifyNativeAudioTail(changeSpeed: true)
         try await verifyNativeAudioTail(changeSpeed: false)
@@ -781,11 +1057,18 @@ final class FramesTests: XCTestCase {
         let clock = ContinuousClock()
         let started = clock.now
         var endedAt: ContinuousClock.Instant?
+        if !changeSpeed {
+            pipeline.setVideoSurface(ObjectIdentifier(pipeline), visible: false)
+        }
         pipeline.onPlaybackEnded = { endedAt = clock.now }
         pipeline.play()
         var speedChange: (instant: ContinuousClock.Instant, position: Double)?
         while endedAt == nil, clock.now < started + .seconds(8) {
-            _ = pipeline.nextFrameForDisplay()
+            // Once the last picture has drained, simulate the canvas going away.
+            // The remaining audio and completion must proceed without frame requests.
+            if changeSpeed && (pipeline.currentTime < 3.6 || pipeline.frameQueue.count > 0) {
+                _ = pipeline.nextFrameForDisplay()
+            }
             if changeSpeed, speedChange == nil, pipeline.currentTime >= 2 {
                 speedChange = (clock.now, pipeline.currentTime)
                 pipeline.setPlaybackRate(2)

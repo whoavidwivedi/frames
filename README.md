@@ -75,7 +75,7 @@ Designed for native macOS and keyboard-first navigation:
 | `S` | Toggle subtitle track selector sheet |
 | `I` | Toggle Apple Silicon hardware stats HUD |
 | `⌘O` | Open video file(s) via native macOS dialog |
-| `Esc` | Return to Dashboard / Exit Fullscreen / Resign Search |
+| `Esc` | Dismiss active controls or search, exit fullscreen, then return to the dashboard |
 
 ---
 

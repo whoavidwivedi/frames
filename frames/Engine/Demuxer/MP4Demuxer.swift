@@ -561,8 +561,23 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
 
         // 2. Parse trak boxes
         let trakBoxes = childBoxes.filter { $0.type == .trak }
+        let chapterTrackIDs = Set(trakBoxes.flatMap { trackBox in
+            let fields = parseBoxList(data: trackBox.payload)
+            guard let header = fields.first(where: { $0.type == .tkhd }),
+                  header.payload.count >= 4, header.payload[3] & 1 != 0 else { return [UInt64]() }
+            return fields.filter { $0.type == FourCC("tref") }.flatMap { reference in
+                parseBoxList(data: reference.payload).filter { $0.type == FourCC("chap") }.flatMap { chapters in
+                    chapters.payload.withUnsafeBytes { bytes in
+                        (0..<(bytes.count / 4)).map { index in
+                            UInt64(bytes.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self).bigEndian)
+                        }
+                    }
+                }
+            }
+        })
         for trakBox in trakBoxes {
             if let parsedTrack = parseTrak(data: trakBox.payload) {
+                if parsedTrack.track.isSubtitle && chapterTrackIDs.contains(parsedTrack.track.trackNumber) { continue }
                 tracks[parsedTrack.track.trackNumber] = parsedTrack.track
                 trackPlaybackStates[parsedTrack.track.trackNumber] = parsedTrack
             }

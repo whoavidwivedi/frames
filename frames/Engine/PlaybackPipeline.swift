@@ -626,7 +626,7 @@ public final class PlaybackPipeline: ObservableObject {
         }
         switch url.pathExtension.lowercased() {
         case "mkv", "webm", "mka": return .matroska
-        case "mp4", "mov", "m4v", "m4a", "3gp", "3g2": return .mp4
+        case "mp4", "mov", "m4v", "m4a", "m4b", "3gp", "3g2": return .mp4
         case "ivf": return .ivf
         case "avi": return .avi
         default: return .unknown
@@ -643,6 +643,9 @@ public final class PlaybackPipeline: ObservableObject {
     private let scrubCacheGate = ScrubCacheGate()
     public let packetChunkBuffer = PacketChunkBuffer(maxCapacity: 256)
     private var lastReportedUIClock: Double = -1.0
+    private var clockReportingTask: Task<Void, Never>?
+    private var reportsVideoVisibility = false
+    private var visibleVideoSurfaces: Set<ObjectIdentifier> = []
     public private(set) var nominalFrameDuration: Double = 1.0 / 30.0
     
     public var currentNominalFrameDuration: Double {
@@ -1115,6 +1118,7 @@ public final class PlaybackPipeline: ObservableObject {
         audioEngine?.setPlaybackRate(playbackRate)
         audioEngine?.play()
         transition(to: .playing)
+        startClockReporting()
         
         if resumeAfterStep {
             seek(to: currentTime)
@@ -1128,6 +1132,8 @@ public final class PlaybackPipeline: ObservableObject {
         
         let finalTime = currentPlaybackTime()
         isPlaying = false
+        clockReportingTask?.cancel()
+        clockReportingTask = nil
         isScrubbingActive = false
         pendingScrubTarget = nil
         scrubResumeOnExit = false
@@ -1148,6 +1154,8 @@ public final class PlaybackPipeline: ObservableObject {
         guard isPlaying else { return }
         self.isDemuxerEOF = true
         isPlaying = false
+        clockReportingTask?.cancel()
+        clockReportingTask = nil
         audioEngine?.pause()
         feederTask?.cancel()
         feederTask = nil
@@ -1188,6 +1196,8 @@ public final class PlaybackPipeline: ObservableObject {
         needsSeekAfterFrameStep = false
         loadToken &+= 1
         isPlaying = false
+        clockReportingTask?.cancel()
+        clockReportingTask = nil
         self.isDemuxerEOF = false
         isScrubbingActive = false
         pendingScrubTarget = nil
@@ -1587,21 +1597,8 @@ public final class PlaybackPipeline: ObservableObject {
     /// Called by the 120Hz CADisplayLink to acquire the current frame matching the display cadence.
     public func nextFrameForDisplay() -> CVPixelBuffer? {
         return autoreleasepool {
-            let masterClock: Double
-            if isPlaying {
-                masterClock = currentPlaybackTime()
+            let masterClock = isPlaying ? currentPlaybackTime() : currentTime
 
-                // Throttle UI property changes and notifications to ~20Hz (every 50ms) to avoid SwiftUI invalidation floods
-                if abs(masterClock - lastReportedUIClock) >= 0.048 {
-                    lastReportedUIClock = masterClock
-                    currentTime = masterClock
-                    onTimeUpdate?(masterClock)
-                }
-
-            } else {
-                masterClock = currentTime
-            }
-            
             guard let (frame, _) = frameQueue.dequeueNext(forMasterClock: masterClock, frameDuration: nominalFrameDuration) else {
                 return nil
             }
@@ -1614,6 +1611,39 @@ public final class PlaybackPipeline: ObservableObject {
                                              "pixelFormat=\(pixelFormat, privacy: .public) surfaceBacked=\(surfaceBacked, privacy: .public)")
             }
             return frame
+        }
+    }
+
+    func setVideoSurface(_ id: ObjectIdentifier, visible: Bool) {
+        reportsVideoVisibility = true
+        if visible {
+            visibleVideoSurfaces.insert(id)
+        } else {
+            visibleVideoSurfaces.remove(id)
+        }
+    }
+
+    private func startClockReporting() {
+        clockReportingTask?.cancel()
+        clockReportingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(50), tolerance: .milliseconds(8))
+                } catch {
+                    return
+                }
+                guard let self, self.isPlaying else { return }
+                let time = self.currentPlaybackTime()
+                if self.reportsVideoVisibility, self.visibleVideoSurfaces.isEmpty,
+                   let (frame, _) = self.frameQueue.dequeueNext(forMasterClock: time,
+                                                               frameDuration: self.nominalFrameDuration) {
+                    self.renderer?.setBufferForDisplay(frame)
+                }
+                guard abs(time - self.lastReportedUIClock) >= 0.048 else { continue }
+                self.lastReportedUIClock = time
+                self.currentTime = time
+                self.onTimeUpdate?(time)
+            }
         }
     }
 

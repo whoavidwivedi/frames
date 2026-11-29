@@ -8,7 +8,7 @@ public struct SpeedSelectorPanel: View {
     @Bindable var engine: VideoPlayerEngine
     @State private var hoveredSpeed: Float? = nil
 
-    private let presets: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let presets: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     public init(engine: VideoPlayerEngine) {
         self.engine = engine
@@ -54,7 +54,7 @@ public struct SpeedSelectorPanel: View {
 
             // Presets Grid with Subtle Hover Pill Fill and Tactile Press Feedback
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                ForEach(presets, id: \.self) { speed in
+                ForEach(Self.presets, id: \.self) { speed in
                     presetButton(speed: speed)
                 }
             }

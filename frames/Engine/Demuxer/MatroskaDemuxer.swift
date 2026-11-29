@@ -39,6 +39,13 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     public private(set) var tracks: [UInt64: DemuxedTrack] = [:]
     public private(set) var cuePoints: [CuePointEntry] = []
 
+    public struct Chapter: Sendable {
+        public let title: String?
+        public let startTime: Double
+    }
+
+    public private(set) var chapters: [Chapter] = []
+
     public var videoTracks: [DemuxedTrack] {
         tracks.values
             .filter { $0.isVideo }
@@ -73,6 +80,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     }
 
     private var segmentDataOffset: UInt64 = 0
+    private var segmentEndOffset: UInt64 = 0
+    private var didReadChapters = false
     private var firstClusterOffset: UInt64? = nil
     private var currentClusterTimestamp: Int64 = 0
     private var currentOffset: UInt64 = 0
@@ -328,12 +337,13 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
         }
 
         self.segmentDataOffset = segmentElement.payloadOffset
+        self.segmentEndOffset = segmentDataOffset + min(segmentElement.payloadSize, fileSize - segmentDataOffset)
         self.currentOffset = segmentDataOffset
 
-        // Scan primary master elements under Segment (SeekHead, Info, Tracks, Cues)
+        // Scan primary master elements under Segment (SeekHead, Info, Tracks, Cues, Chapters)
         var offset = segmentDataOffset
         self.firstClusterOffset = nil
-        let scanLimit = min(fileSize, mkvCheckedAdd(segmentDataOffset, 50 * 1024 * 1024) ?? fileSize) // Read first 50MB for headers
+        let scanLimit = min(segmentEndOffset, mkvCheckedAdd(segmentDataOffset, 50 * 1024 * 1024) ?? segmentEndOffset) // Read first 50MB for headers
 
         while offset < scanLimit {
             guard let elem = readElement(at: offset) else { break }
@@ -355,6 +365,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                 if let payload = try? readBytes(offset: elem.payloadOffset, length: Int(elem.payloadSize)) {
                     parseCues(data: payload)
                 }
+            case .chapters:
+                loadChapters(from: elem)
             case .cluster:
                 if firstClusterOffset == nil {
                     firstClusterOffset = offset
@@ -521,6 +533,13 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             }
         }
 
+        if seekID == EBMLID.chapters.rawValue, !didReadChapters,
+           let offset = mkvCheckedAdd(segmentDataOffset, seekPos),
+           offset < segmentEndOffset,
+           let elem = readElement(at: offset), elem.id == .chapters {
+            loadChapters(from: elem)
+        }
+
         // 2. If Seek points to Cues, parse them on demand
         if seekID == EBMLID.cues.rawValue && cuePoints.isEmpty {
             let cuesAbsoluteOffset = segmentDataOffset + seekPos
@@ -534,6 +553,133 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                 }
             }
         }
+    }
+
+    // MARK: - Chapters Parser
+
+    private func loadChapters(from element: ElementHeader) {
+        // Keep file-open work bounded even when metadata advertises an oversized payload.
+        guard !didReadChapters,
+              element.payloadOffset <= segmentEndOffset,
+              element.payloadSize <= segmentEndOffset - element.payloadOffset,
+              element.payloadSize <= 1024 * 1024,
+              let data = try? readBytes(offset: element.payloadOffset, length: Int(element.payloadSize)) else {
+            return
+        }
+
+        didReadChapters = true
+        chapters = data.withUnsafeBytes { raw in
+            let preferredLanguages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
+            var selected: [Chapter]?
+            for (id, entry) in Self.chapterElements(in: raw, range: 0..<raw.count) where id == .editionEntry {
+                let fields = Self.chapterElements(in: raw, range: entry)
+                func flag(_ flagID: EBMLID) -> Bool {
+                    guard let range = fields.first(where: { $0.id == flagID })?.range else { return false }
+                    return EBMLVint.parseUInt(from: raw, offset: range.lowerBound, length: range.count) == 1
+                }
+                // A normal seek uses the segment's time axis. Ordered editions have their own timeline.
+                guard !flag(.editionFlagOrdered), !flag(.editionFlagHidden) else { continue }
+                let isDefault = flag(.editionFlagDefault)
+                guard selected == nil || isDefault else { continue }
+                var edition: [Chapter] = []
+                for (id, atom) in fields where id == .chapterAtom {
+                    Self.appendChapterAtom(in: raw, range: atom, depth: 0,
+                                           preferredLanguages: preferredLanguages, chapters: &edition)
+                }
+                selected = edition
+                if isDefault { break }
+            }
+            return (selected ?? []).sorted { $0.startTime < $1.startTime }
+        }
+    }
+
+    private static func appendChapterAtom(in raw: UnsafeRawBufferPointer, range: Range<Int>, depth: Int,
+                                          preferredLanguages: [Locale.Language], chapters: inout [Chapter]) {
+        guard depth < 16, chapters.count < 4096 else { return }
+        let fields = chapterElements(in: raw, range: range)
+        var start: UInt64?
+        var isHidden = false
+        var isEnabled = true
+        var title: String?
+        var titleRank = Int.max
+
+        for (id, payload) in fields {
+            switch id {
+            case .chapterTimeStart:
+                start = EBMLVint.parseUInt(from: raw, offset: payload.lowerBound, length: payload.count)
+            case .chapterFlagHidden:
+                isHidden = EBMLVint.parseUInt(from: raw, offset: payload.lowerBound, length: payload.count) == 1
+            case .chapterFlagEnabled:
+                isEnabled = EBMLVint.parseUInt(from: raw, offset: payload.lowerBound, length: payload.count) != 0
+            case .chapterSegmentUUID:
+                return
+            case .chapterDisplay:
+                var displayTitle: String?
+                var legacyLanguages: [Locale.Language] = []
+                var languages: [Locale.Language] = []
+                for (displayID, value) in chapterElements(in: raw, range: payload) {
+                    switch displayID {
+                    case .chapString:
+                        if value.count <= 4096 {
+                            displayTitle = EBMLVint.parseString(from: raw, offset: value.lowerBound, length: value.count)
+                        }
+                    case .chapLanguage, .chapLanguageBCP47:
+                        guard value.count <= 128,
+                              let code = EBMLVint.parseString(from: raw, offset: value.lowerBound, length: value.count) else { continue }
+                        let language = Locale.Language(identifier: code)
+                        if displayID == .chapLanguageBCP47 {
+                            languages.append(language)
+                        } else {
+                            legacyLanguages.append(language)
+                        }
+                    default:
+                        break
+                    }
+                }
+                guard let displayTitle, !displayTitle.isEmpty else { continue }
+                if languages.isEmpty {
+                    languages = legacyLanguages.isEmpty ? [Locale.Language(identifier: "en")] : legacyLanguages
+                }
+                let rank = preferredLanguages.firstIndex { preferred in
+                    languages.contains { $0.languageCode == preferred.languageCode }
+                } ?? preferredLanguages.count
+                if rank < titleRank {
+                    title = displayTitle
+                    titleRank = rank
+                }
+            default:
+                break
+            }
+        }
+
+        guard isEnabled else { return }
+        if !isHidden, let start {
+            // ChapterTimeStart uses nanoseconds directly, independent of Segment TimestampScale.
+            chapters.append(Chapter(title: title, startTime: Double(start) / 1_000_000_000))
+        }
+        for (id, child) in fields where id == .chapterAtom {
+            appendChapterAtom(in: raw, range: child, depth: depth + 1,
+                              preferredLanguages: preferredLanguages, chapters: &chapters)
+        }
+    }
+
+    private static func chapterElements(in raw: UnsafeRawBufferPointer, range: Range<Int>) -> [(id: EBMLID, range: Range<Int>)] {
+        var cursor = range.lowerBound
+        var elements: [(EBMLID, Range<Int>)] = []
+        while cursor < range.upperBound {
+            guard let id = EBMLVint.parseElementID(from: raw, offset: cursor),
+                  id.length < range.upperBound - cursor else { break }
+            cursor += id.length
+            guard let size = EBMLVint.parseDataSize(from: raw, offset: cursor),
+                  !size.isUnknownSize, size.length <= range.upperBound - cursor else { break }
+            cursor += size.length
+            guard let length = mkvLength(size.value, available: range.upperBound - cursor) else { break }
+            if let identifier = EBMLID(rawValue: id.value) {
+                elements.append((identifier, cursor..<(cursor + length)))
+            }
+            cursor += length
+        }
+        return elements
     }
 
     // MARK: - Tracks Parser

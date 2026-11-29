@@ -128,6 +128,14 @@ public final class VideoPlayerEngine {
     // MARK: - Metadata & Hardware
     public var metadata: VideoMetadata = VideoMetadata()
 
+    struct Chapter: Identifiable {
+        let id: Int
+        let title: String
+        let startTime: Double
+    }
+
+    private(set) var chapters: [Chapter] = []
+
     // MARK: - Audio & Subtitle Tracks
     public var availableAudioTracks: [AudioTrack] = []
     public var selectedAudioTrack: AudioTrack?
@@ -146,6 +154,7 @@ public final class VideoPlayerEngine {
     }
 
     // MARK: - UI Interaction State
+    @ObservationIgnored var timelineHasKeyboardFocus = false
     public var isScrubbing: Bool = false {
         didSet {
             clockStore.isScrubbing = isScrubbing
@@ -259,13 +268,13 @@ public final class VideoPlayerEngine {
 
     // MARK: - Media Lifecycle
     public func unloadMedia() {
+        PictureInPictureManager.shared.exitIfOwned(by: self)
         pendingPlaybackIntent = nil
         if let url = currentURL, !url.path.isEmpty, duration > 0 {
             let progress = hasEnded ? 1.0 : (currentTime / duration)
             LibraryManager.shared.recordPlayback(url: url, duration: duration, progress: progress)
         }
 
-        PictureInPictureManager.shared.exitPictureInPicture()
         loadGeneration &+= 1
         seekGeneration &+= 1
         activeChaseSeek = nil
@@ -296,6 +305,7 @@ public final class VideoPlayerEngine {
         activeSubtitleText = ""
         availableSubtitleTracks = [SubtitleTrack.off]
         selectedSubtitleTrack = SubtitleTrack.off
+        chapters = []
         availableAudioTracks = []
         selectedAudioTrack = nil
         audioTrackSelectionError = nil
@@ -318,6 +328,7 @@ public final class VideoPlayerEngine {
             return
         }
 
+        PictureInPictureManager.shared.exitIfOwned(by: self)
         playbackSignposter.emitEvent("Open Requested")
         pendingPlaybackIntent = autoPlay
         loadGeneration &+= 1
@@ -359,6 +370,7 @@ public final class VideoPlayerEngine {
         self.activeSubtitleText = ""
         self.availableSubtitleTracks = [SubtitleTrack.off]
         self.selectedSubtitleTrack = SubtitleTrack.off
+        chapters = []
         self.availableAudioTracks = []
         self.selectedAudioTrack = nil
         self.playbackError = nil
@@ -377,29 +389,44 @@ public final class VideoPlayerEngine {
                 return
             }
 
+            let audioAsset: AVURLAsset?
+            if containerType == .mp4, ["m4a", "m4b"].contains(url.pathExtension.lowercased()) {
+                let candidate = AVURLAsset(url: url)
+                if let tracks = try? await candidate.load(.tracks),
+                   tracks.contains(where: { $0.mediaType == .audio }),
+                   !tracks.contains(where: { $0.mediaType == .video }) {
+                    audioAsset = candidate
+                } else {
+                    audioAsset = nil
+                }
+            } else {
+                audioAsset = nil
+            }
+            guard loadGeneration == generation else { return }
             let shouldPlay = pendingPlaybackIntent ?? autoPlay
             // Allow matched measurements of the system and native players
             // against the same ISO media file and the same app build.
             let measureSystemPlayer = containerType == .mp4
                 && ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_SYSTEM_PLAYER"] == "1"
-            if containerType != .unknown && !measureSystemPlayer {
+            if containerType != .unknown && !measureSystemPlayer && audioAsset == nil {
                 startNativePipeline(url: url, autoPlay: shouldPlay, containerType: containerType)
             } else {
                 pendingPlaybackIntent = nil
                 isPlaying = false
+                isAudioOnly = audioAsset != nil
                 loadAVPlayerPipeline(url: url, initialSeekTime: pendingInitialSeekTime,
-                                     generation: generation, autoPlay: shouldPlay)
+                                     generation: generation, autoPlay: shouldPlay, inspectedAsset: audioAsset)
             }
         }
     }
 
     /// Secondary fallback pipeline leveraging AVFoundation for streaming protocols
     /// and formats outside of Frames' native binary demuxer suite.
-    private func loadAVPlayerPipeline(url: URL, initialSeekTime: Double?, generation: UInt, autoPlay: Bool, nativeError: String? = nil) {
+    private func loadAVPlayerPipeline(url: URL, initialSeekTime: Double?, generation: UInt, autoPlay: Bool, nativeError: String? = nil, inspectedAsset: AVURLAsset? = nil) {
         playbackSignposter.emitEvent("System Player Selected")
         self.isNativePipelineActive = false
 
-        let asset = AVURLAsset(url: url)
+        let asset = inspectedAsset ?? AVURLAsset(url: url)
         let playerItem = AVPlayerItem(asset: asset)
 
         // Apple Silicon low-latency audio/video configuration with broad time-pitch scaling
@@ -425,6 +452,7 @@ public final class VideoPlayerEngine {
             await self.extractTracks(from: playerItem, generation: generation)
             guard self.loadGeneration == generation, self.currentURL == url else { return }
             self.checkForExternalSubtitles(videoURL: url)
+            await self.loadChapters(from: asset, generation: generation)
         }
     }
 
@@ -1147,7 +1175,29 @@ public final class VideoPlayerEngine {
                 play()
             }
             checkForExternalSubtitles(videoURL: url)
+            if containerType == .mp4 {
+                await loadChapters(from: AVURLAsset(url: url), generation: generation)
+            } else if let matroska = nativePipeline.matroskaDemuxer {
+                chapters = matroska.chapters.enumerated().map { index, chapter in
+                    Chapter(id: index, title: chapter.title ?? "Chapter \(index + 1)", startTime: chapter.startTime)
+                }
+            }
         }
+    }
+
+    private func loadChapters(from asset: AVAsset, generation: UInt) async {
+        guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: Locale.preferredLanguages) else { return }
+        var chapters: [Chapter] = []
+        for (index, group) in groups.enumerated() {
+            guard loadGeneration == generation else { return }
+            let startTime = group.timeRange.start.seconds
+            guard startTime.isFinite, startTime >= 0 else { continue }
+            let titleItem = AVMetadataItem.metadataItems(from: group.items, filteredByIdentifier: .commonIdentifierTitle).first
+            let title = try? await (titleItem ?? group.items.first)?.load(.stringValue)
+            chapters.append(Chapter(id: index, title: title ?? "Chapter \(index + 1)", startTime: startTime))
+        }
+        guard loadGeneration == generation else { return }
+        self.chapters = chapters.sorted { $0.startTime < $1.startTime }
     }
 
     // MARK: - Metadata Extraction
@@ -1206,6 +1256,7 @@ public final class VideoPlayerEngine {
 
         guard loadGeneration == generation, currentURL == url else { return }
         isAudioOnly = audioOnly
+        if audioOnly { PictureInPictureManager.shared.exitIfOwned(by: self) }
         if duration <= 0, meta.duration > 0 { duration = meta.duration }
         self.metadata = meta
     }

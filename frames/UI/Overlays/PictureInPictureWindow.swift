@@ -1,19 +1,35 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import AVKit
 
 @MainActor
 @Observable
-public final class PictureInPictureManager {
+public final class PictureInPictureManager: NSObject, AVPictureInPictureControllerDelegate {
     public static let shared = PictureInPictureManager()
 
     public private(set) var isPictureInPicture: Bool = false
     private var pipPanel: NSPanel?
+    private var systemController: AVPictureInPictureController?
+    private weak var systemSource: PlayerContainerNSView?
+    private let videoCanvases = NSHashTable<PlayerContainerNSView>.weakObjects()
+
+    var usesFloatingPanel: Bool { pipPanel != nil }
     private weak var currentEngine: VideoPlayerEngine?
 
-    private init() {}
+    private override init() { super.init() }
+
+    func registerVideoCanvas(_ canvas: PlayerContainerNSView) {
+        videoCanvases.add(canvas)
+    }
+
+    func canToggle(for engine: VideoPlayerEngine) -> Bool {
+        if isPictureInPicture { return currentEngine === engine }
+        return engine.currentURL != nil && !engine.isAudioOnly && engine.playbackError == nil
+    }
 
     public func toggle(engine: VideoPlayerEngine) {
+        guard canToggle(for: engine) else { return }
         if isPictureInPicture {
             exitPictureInPicture()
         } else {
@@ -22,11 +38,28 @@ public final class PictureInPictureManager {
     }
 
     public func enterPictureInPicture(engine: VideoPlayerEngine) {
-        guard !isPictureInPicture else { return }
+        guard !isPictureInPicture, canToggle(for: engine) else { return }
         self.currentEngine = engine
         self.isPictureInPicture = true
         WindowManager.shared.isPictureInPicture = true
 
+        if !engine.isNativePipelineActive,
+           engine.selectedSubtitleTrack.id == SubtitleTrack.off.id,
+           let source = videoCanvases.allObjects.first(where: {
+               $0.window != nil && $0.playerLayer.player === engine.player
+                   && $0.systemPictureInPictureController?.isPictureInPicturePossible == true
+           }),
+           let controller = source.systemPictureInPictureController {
+            systemSource = source
+            systemController = controller
+            controller.delegate = self
+            controller.startPictureInPicture()
+        } else {
+            showFloatingPanel(engine: engine)
+        }
+    }
+
+    private func showFloatingPanel(engine: VideoPlayerEngine) {
         let pipView = PictureInPictureContentView(engine: engine)
         let hostingView = NSHostingView(rootView: pipView)
 
@@ -69,10 +102,58 @@ public final class PictureInPictureManager {
 
     public func exitPictureInPicture() {
         guard isPictureInPicture else { return }
+        if let controller = systemController {
+            systemController = nil
+            systemSource = nil
+            controller.stopPictureInPicture()
+        }
+        resetPictureInPicture()
+    }
+
+    private func resetPictureInPicture() {
         isPictureInPicture = false
         WindowManager.shared.isPictureInPicture = false
         pipPanel?.close()
         pipPanel = nil
+        currentEngine = nil
+    }
+
+    public func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        if systemController !== controller { controller.stopPictureInPicture() }
+    }
+
+    public func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard systemController === controller else { return }
+        systemController = nil
+        systemSource = nil
+        resetPictureInPicture()
+    }
+
+    public func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                           failedToStartPictureInPictureWithError error: Error) {
+        guard systemController === controller else { return }
+        systemController = nil
+        systemSource = nil
+        if let engine = currentEngine {
+            showFloatingPanel(engine: engine)
+        } else {
+            resetPictureInPicture()
+        }
+    }
+
+    public func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                           restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping @Sendable (Bool) -> Void) {
+        guard controller === systemController, let window = systemSource?.window else {
+            completionHandler(false)
+            return
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        completionHandler(true)
+    }
+
+    func exitIfOwned(by engine: VideoPlayerEngine) {
+        if currentEngine === engine { exitPictureInPicture() }
     }
 
     public func closePictureInPicture(stopPlayback: Bool = true) {
@@ -101,7 +182,8 @@ public struct PictureInPictureContentView: View {
                 MetalVideoCanvasView(
                     renderer: engine.nativePipeline.renderer,
                     isPlaying: engine.isPlaying,
-                    videoFrameRate: engine.metadata.frameRate > 0 ? engine.metadata.frameRate : 60.0
+                    videoFrameRate: engine.metadata.frameRate > 0 ? engine.metadata.frameRate : 60.0,
+                    playbackPipeline: engine.nativePipeline
                 ) {
                     engine.nativePipeline.nextFrameForDisplay()
                 }

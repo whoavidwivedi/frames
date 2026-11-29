@@ -2516,14 +2516,21 @@ public enum FramesTestSuite {
         assertTest("PictureInPictureManager Initial State Inactive", condition: !pipMgr.isPictureInPicture)
 
         pipMgr.enterPictureInPicture(engine: pipEngine)
+        assertTest("PictureInPictureManager Rejects an Empty Session", condition: !pipMgr.isPictureInPicture)
+        pipEngine.loadMedia(from: URL(fileURLWithPath: "/tmp/frames-pip-test.mp4"), autoPlay: false)
+        pipMgr.enterPictureInPicture(engine: pipEngine)
         assertTest("PictureInPictureManager State Active", condition: pipMgr.isPictureInPicture)
         assertTest("WindowManager PictureInPicture State Synced", condition: WindowManager.shared.isPictureInPicture)
+        let anotherEngine = VideoPlayerEngine()
+        anotherEngine.unloadMedia()
+        assertTest("Another Session Cannot Close the Picture in Picture Window",
+                   condition: pipMgr.isPictureInPicture && !pipMgr.canToggle(for: anotherEngine))
 
         let pipContentView = PictureInPictureContentView(engine: pipEngine)
         let pipHostingView = NSHostingView(rootView: pipContentView)
         assertTest("PictureInPictureContentView NSHostingView Mount Operable", condition: pipHostingView.fittingSize.width > 0)
 
-        pipMgr.exitPictureInPicture()
+        pipEngine.unloadMedia()
         assertTest("PictureInPictureManager State Inactive After Exit", condition: !pipMgr.isPictureInPicture)
         assertTest("WindowManager PictureInPicture State Inactive After Exit", condition: !WindowManager.shared.isPictureInPicture)
 
@@ -2769,6 +2776,38 @@ public enum FramesTestSuite {
             demuxer.close()
         }
         try? FileManager.default.removeItem(at: tempMKVURL)
+
+        // A SeekHead can point to chapters beyond an unknown-size Cluster.
+        func smallEBMLElement(_ id: [UInt8], _ body: [UInt8]) -> [UInt8] {
+            id + [0x80 | UInt8(body.count)] + body
+        }
+        let titleDisplay = smallEBMLElement([0x80], smallEBMLElement([0x85], Array("Opening".utf8)))
+        let laterAtom = smallEBMLElement([0xB6], smallEBMLElement([0x91], [0x95, 0x02, 0xF9, 0x00]))
+        let hiddenAtom = smallEBMLElement([0xB6], [0x91, 0x81, 0x00, 0x98, 0x81, 0x01])
+        let openingAtom = smallEBMLElement([0xB6], [0x91, 0x81, 0x00] + titleDisplay + laterAtom)
+        let fallbackEdition = smallEBMLElement([0x45, 0xB9], laterAtom)
+        let defaultEdition = smallEBMLElement([0x45, 0xB9], [0x45, 0xDB, 0x81, 0x01] + hiddenAtom + openingAtom)
+        let chaptersElement = smallEBMLElement([0x10, 0x43, 0xA7, 0x70], fallbackEdition + defaultEdition)
+        let unknownCluster: [UInt8] = [0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00]
+        func chapterSeekHead(position: UInt8) -> [UInt8] {
+            let seekID = smallEBMLElement([0x53, 0xAB], [0x10, 0x43, 0xA7, 0x70])
+            let seekPosition = smallEBMLElement([0x53, 0xAC], [position])
+            let entry = smallEBMLElement([0x4D, 0xBB], seekID + seekPosition)
+            return smallEBMLElement([0x11, 0x4D, 0x9B, 0x74], entry)
+        }
+        let chaptersPosition = UInt8(chapterSeekHead(position: 0).count + unknownCluster.count)
+        let chapterMKVURL = tempMKVURL.deletingLastPathComponent().appendingPathComponent("test_chapters_\(UUID().uuidString).mkv")
+        var chapterMKV = Data(mkvBytes.prefix(22))
+        chapterMKV.append(contentsOf: chapterSeekHead(position: chaptersPosition) + unknownCluster + chaptersElement)
+        try? chapterMKV.write(to: chapterMKVURL)
+        let chapterDemuxer = try? MatroskaDemuxer(url: chapterMKVURL)
+        assertTest("Matroska default edition and hidden chapter flags",
+                   condition: chapterDemuxer?.chapters.count == 2)
+        assertTest("Matroska indexed chapter titles and nested nanosecond timestamps",
+                   condition: chapterDemuxer?.chapters.first?.title == "Opening"
+                       && chapterDemuxer?.chapters.map(\.startTime) == [0, 2.5])
+        chapterDemuxer?.close()
+        try? FileManager.default.removeItem(at: chapterMKVURL)
 
         // 5. CoreAudio Rate Switch Smoothing & Dynamic Headroom
         let dummyAudioTrackRate = DemuxedTrack(trackNumber: 2, trackUID: 202, type: .audio, codecID: "A_AAC", sampleRate: 48000.0, channels: 2)
