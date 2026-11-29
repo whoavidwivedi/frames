@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AppKit
+import IOKit.pwr_mgt
 
 public struct VideoCanvasView: NSViewRepresentable {
     public let player: AVPlayer
@@ -19,16 +20,14 @@ public struct VideoCanvasView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> PlayerContainerNSView {
         let view = PlayerContainerNSView()
-        view.playerLayer.player = player
+        view.setPlayer(player)
         view.onSingleClick = onSingleClick
         view.onDoubleClick = onDoubleClick
         return view
     }
 
     public func updateNSView(_ nsView: PlayerContainerNSView, context: Context) {
-        if nsView.playerLayer.player != player {
-            nsView.playerLayer.player = player
-        }
+        nsView.setPlayer(player)
         nsView.onSingleClick = onSingleClick
         nsView.onDoubleClick = onDoubleClick
     }
@@ -40,6 +39,9 @@ public final class PlayerContainerNSView: NSView {
     public var onDoubleClick: (() -> Void)?
 
     private var clickTimer: Timer?
+    private let displaySleep = PlaybackDisplaySleepAssertion()
+    private var playbackObservation: NSKeyValueObservation?
+    private var displayReadyObservation: NSKeyValueObservation?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -49,6 +51,35 @@ public final class PlayerContainerNSView: NSView {
     public required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupLayer()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func setPlayer(_ player: AVPlayer) {
+        guard playerLayer.player !== player else { return }
+        playerLayer.player = player
+        // The same visibility policy owns idle-display sleep for both presenters.
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        playbackObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in self?.updateDisplaySleep() }
+        }
+        displayReadyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in self?.updateDisplaySleep() }
+        }
+        updateDisplaySleep()
+    }
+
+    @objc private func windowOcclusionDidChange(_ notification: Notification) {
+        updateDisplaySleep()
+    }
+
+    private func updateDisplaySleep() {
+        displaySleep.setActive(
+            isVideoPresentationVisible && playerLayer.isReadyForDisplay
+                && playerLayer.player?.timeControlStatus == .playing
+        )
     }
 
     private func setupLayer() {
@@ -73,9 +104,25 @@ public final class PlayerContainerNSView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let window = window {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        if let window {
             playerLayer.contentsScale = window.backingScaleFactor
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowOcclusionDidChange(_:)),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
         }
+        updateDisplaySleep()
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        updateDisplaySleep()
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateDisplaySleep()
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -89,5 +136,45 @@ public final class PlayerContainerNSView: NSView {
                 self?.onSingleClick?()
             }
         }
+    }
+}
+
+extension NSView {
+    var isVideoPresentationVisible: Bool {
+        !isHiddenOrHasHiddenAncestor && window?.occlusionState.contains(.visible) == true
+    }
+}
+
+/// Prevents automatic display sleep while a playable video has a visible consumer.
+final class PlaybackDisplaySleepAssertion {
+    private var id: IOPMAssertionID = 0
+    private var requested = false
+
+    func setActive(_ active: Bool) {
+        guard active != requested else { return }
+        requested = active
+        if active {
+            playbackSignposter.emitEvent("Visible Video Playback Started")
+            var assertion: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Frames visible video playback" as CFString,
+                &assertion
+            )
+            if result == kIOReturnSuccess {
+                id = assertion
+            }
+        } else {
+            playbackSignposter.emitEvent("Visible Video Playback Stopped")
+            if id != 0 {
+                IOPMAssertionRelease(id)
+                id = 0
+            }
+        }
+    }
+
+    deinit {
+        if id != 0 { IOPMAssertionRelease(id) }
     }
 }

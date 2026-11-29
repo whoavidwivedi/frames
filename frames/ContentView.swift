@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var updateManager = UpdateManager.shared
     @State private var settings = SettingsManager.shared
     @State private var snapshotFailureMessage: String?
+    @State private var fileOpenQueue = FileOpenQueue.shared
 
     @MainActor
     init(engine: VideoPlayerEngine) {
@@ -76,6 +77,13 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
+        } else if engine.isAudioOnly {
+            Color.black
+                .onTapGesture {
+                    engine.togglePlayPause()
+                    resetControlsTimer()
+                }
+                .accessibilityHidden(true)
         } else if engine.isNativePipelineActive {
             MetalVideoCanvasView(
                 renderer: engine.nativePipeline.renderer,
@@ -85,6 +93,7 @@ struct ContentView: View {
             ) {
                 engine.nativePipeline.nextFrameForDisplay()
             }
+            .id(engine.nativePipeline.renderer.map(ObjectIdentifier.init))
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
@@ -113,7 +122,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var windowOverlays: some View {
-        // Subtitle Display (unmounted when empty to decouple overlay for direct hardware scanout)
+        // Subtitle Display (unmounted when empty to avoid compositing an unused overlay)
         if !engine.activeSubtitleText.isEmpty {
             SubtitleOverlayView(
                 text: engine.activeSubtitleText
@@ -225,6 +234,11 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .foregroundStyle(ShadcnTheme.foregroundSecondary)
 
+                if fileOpenQueue.hasUpcoming {
+                    ShadcnButton("Play Next File", icon: "forward.end", variant: .secondary, size: .sm) {
+                        if !playNextFile() { returnToDashboard() }
+                    }
+                }
                 ShadcnButton(
                     "Back to Dashboard",
                     icon: "chevron.left",
@@ -250,7 +264,7 @@ struct ContentView: View {
             if engine.currentURL == nil || engine.currentURL?.path.isEmpty == true {
                 // Full Dashboard with Sidebar
                 DashboardView(library: library) { url in
-                    requestPlayVideo(url: url)
+                    fileOpenQueue.submit([url])
                 }
                 .ignoresSafeArea(.all, edges: .top)
             } else {
@@ -298,7 +312,7 @@ struct ContentView: View {
                     themeManager: themeManager,
                     windowManager: windowManager,
                     onPlayURL: { url in
-                        requestPlayVideo(url: url)
+                        fileOpenQueue.submit([url])
                     },
                     onOpenFilePicker: {
                         openFileDialog()
@@ -412,18 +426,32 @@ struct ContentView: View {
                 }
             }
             resetControlsTimer()
+            openPendingFiles()
         }
         .onReceive(NotificationCenter.default.publisher(for: .openVideoNotification)) { notification in
             guard isActiveWindow, let url = notification.object as? URL else { return }
-            handleDroppedURL(url)
+            fileOpenQueue.submit([url])
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openFilesPending)) { _ in
+            openPendingFiles()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            openPendingFiles()
+        }
+        .onChange(of: hostWindow) { _, _ in
+            openPendingFiles()
         }
         .onReceive(NotificationCenter.default.publisher(for: .returnToDashboardNotification)) { _ in
             guard isActiveWindow else { return }
             returnToDashboard()
         }
         .onReceive(NotificationCenter.default.publisher(for: .playbackEndedNotification)) { _ in
-            guard isActiveWindow else { return }
-            returnToDashboard()
+            guard isActiveWindow, engine.hasEnded else { return }
+            if !playNextFile() { returnToDashboard(clearOpenIntent: false) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .playNextFileNotification)) { notification in
+            guard isActiveWindow, notification.object as? VideoPlayerEngine === engine else { return }
+            _ = playNextFile()
         }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotFailedNotification)) { notification in
             guard isActiveWindow else { return }
@@ -442,12 +470,12 @@ struct ContentView: View {
     var body: some View {
         eventContent
         .onDrop(of: [.fileURL], isTargeted: $isTargetedForDrop) { providers in
-            guard let provider = providers.first else { return false }
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url = url {
-                    Task { @MainActor in
-                        handleDroppedURL(url)
-                    }
+            guard !providers.isEmpty else { return false }
+            let intent = fileOpenQueue.beginOpen()
+            let batch = DroppedFileBatch(count: providers.count, intent: intent)
+            for (index, provider) in providers.enumerated() {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    Task { @MainActor in batch.receive(url, at: index) }
                 }
             }
             return true
@@ -481,11 +509,7 @@ struct ContentView: View {
     }
 
     private func requestPlayVideo(url: URL) {
-        guard FileManager.default.fileExists(atPath: url.path) || TestEnvironment.isRunningTests else {
-            library.verifyAndPruneMissingFiles()
-            return
-        }
-
+        pendingResumePrompt = nil
         let resumeMode = SettingsManager.shared.autoResumeMode
         if resumeMode == .startBeginning {
             playVideo(url: url, seekTo: 0.0)
@@ -516,12 +540,13 @@ struct ContentView: View {
     }
 
     private func playVideo(url: URL, seekTo: Double = 0.0, autoPlay: Bool = true) {
-        library.addSingleVideoFile(url: url)
+        library.addSingleVideoFile(url: url, availabilityChecked: true)
         engine.loadMedia(from: url, initialSeekTime: seekTo > 0 ? seekTo : nil, autoPlay: autoPlay)
         updateWindowRepresentation(for: url)
     }
 
-    private func returnToDashboard() {
+    private func returnToDashboard(clearOpenIntent: Bool = true) {
+        if clearOpenIntent { fileOpenQueue.clear() }
         pendingResumePrompt = nil
         hideControlsTimer?.invalidate()
         if WindowManager.shared.isAnyFullscreen {
@@ -552,19 +577,35 @@ struct ContentView: View {
         }
     }
 
-    private func handleDroppedURL(_ url: URL) {
-        let ext = url.pathExtension.lowercased()
-        if ext == "srt" || ext == "vtt" {
-            engine.loadExternalSubtitleFile(from: url)
-        } else {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                library.addFolder(url: url)
-            } else {
-                guard MediaSupport.accepts(url) else { return }
-                requestPlayVideo(url: url)
+    private func openPendingFiles() {
+        guard isActiveWindow else { return }
+        let urls = fileOpenQueue.takePending()
+        guard !urls.isEmpty else { return }
+        let intent = fileOpenQueue.intent
+        Task { @MainActor in
+            let batch = await Task.detached(priority: .userInitiated) { PreparedFileOpen(urls: urls) }.value
+            guard fileOpenQueue.intent == intent else { return }
+            for folder in batch.folders {
+                library.addFolder(url: folder)
+            }
+            if !batch.media.isEmpty {
+                fileOpenQueue.setUpcoming(batch.media)
+                _ = playNextFile()
+            }
+            // A subtitle-only drop applies to the current media. With a movie
+            // batch, sidecars apply to its first available movie.
+            if engine.currentURL != nil, !batch.hasMediaInput || !batch.media.isEmpty {
+                for subtitle in batch.subtitles {
+                    engine.addExternalSubtitleTrack(subtitle)
+                }
             }
         }
+    }
+
+    private func playNextFile() -> Bool {
+        guard let url = fileOpenQueue.next() else { return false }
+        requestPlayVideo(url: url)
+        return true
     }
 
     private func resetControlsTimer(force: Bool = true) {
@@ -607,13 +648,71 @@ struct ContentView: View {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.allowedContentTypes = MediaSupport.contentTypes
         panel.message = "Choose a video or audio file to open in Frames"
 
-        if panel.runModal() == .OK, let url = panel.url {
-            handleDroppedURL(url)
+        if panel.runModal() == .OK {
+            fileOpenQueue.submit(panel.urls)
         }
+    }
+}
+
+@MainActor
+private final class DroppedFileBatch {
+    private var urls: [URL?]
+    private var outstanding: Int
+    private let intent: UUID
+
+    init(count: Int, intent: UUID) {
+        urls = Array(repeating: nil, count: count)
+        outstanding = count
+        self.intent = intent
+    }
+
+    func receive(_ url: URL?, at index: Int) {
+        urls[index] = url
+        outstanding -= 1
+        if outstanding == 0 {
+            FileOpenQueue.shared.submit(urls.compactMap { $0 }, intent: intent)
+        }
+    }
+}
+
+struct PreparedFileOpen: Sendable {
+    let folders: [URL]
+    let media: [URL]
+    let subtitles: [SubtitleTrack]
+    let hasMediaInput: Bool
+
+    nonisolated init(urls: [URL]) {
+        var folders: [URL] = []
+        var media: [URL] = []
+        var subtitles: [SubtitleTrack] = []
+        var hasMediaInput = false
+        for url in urls where url.isFileURL {
+            let ext = url.pathExtension.lowercased()
+            if SubtitleParser.sidecarExtensions.contains(ext) {
+                if let subtitle = try? VideoPlayerEngine.readExternalSubtitleFile(from: url) {
+                    subtitles.append(subtitle)
+                }
+                continue
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var isDirectory: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            if isDirectory.boolValue {
+                folders.append(url)
+            } else if MediaSupport.accepts(url) {
+                hasMediaInput = true
+                if exists { media.append(url) }
+            }
+        }
+        self.folders = folders
+        self.media = media
+        self.subtitles = subtitles
+        self.hasMediaInput = hasMediaInput
     }
 }
 

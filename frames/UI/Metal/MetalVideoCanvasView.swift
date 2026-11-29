@@ -105,6 +105,9 @@ public final class NativeMetalView: NSView {
     public let renderer: MetalVideoRenderer?
     public private(set) var metalLayer: CAMetalLayer?
     public private(set) var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer?
+    private static let plainSystemLayerExperiment =
+        ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_PLAIN_VIDEO_LAYER"] == "1"
+    private let usesPlainSystemLayer: Bool
     private let displaySynchronizer = AVSampleBufferRenderSynchronizer()
     private var displayReceiver: AVSampleBufferVideoRenderer.Receiver?
     private var displayEnqueueTask: Task<Void, Never>?
@@ -114,6 +117,7 @@ public final class NativeMetalView: NSView {
     private var formatDescription: CMVideoFormatDescription?
     private var lastEnqueuedBuffer: CVPixelBuffer?
     private var displayLink: CADisplayLink?
+    private let displaySleep = PlaybackDisplaySleepAssertion()
     private var settingsObserver: AnyObject?
     private var powerSource: CFRunLoopSource?
     public private(set) var needsRender = true
@@ -129,8 +133,13 @@ public final class NativeMetalView: NSView {
     
     // MARK: - Init
     
-    public init(renderer: MetalVideoRenderer?) {
+    public convenience init(renderer: MetalVideoRenderer?) {
+        self.init(renderer: renderer, usesPlainSystemLayer: Self.plainSystemLayerExperiment)
+    }
+
+    init(renderer: MetalVideoRenderer?, usesPlainSystemLayer: Bool) {
         self.renderer = renderer
+        self.usesPlainSystemLayer = usesPlainSystemLayer
         super.init(frame: .zero)
         self.wantsLayer = true
         setupMetalLayer()
@@ -139,6 +148,7 @@ public final class NativeMetalView: NSView {
     
     required init?(coder: NSCoder) {
         self.renderer = MetalVideoRenderer()
+        self.usesPlainSystemLayer = Self.plainSystemLayerExperiment
         super.init(coder: coder)
         self.wantsLayer = true
         setupMetalLayer()
@@ -147,6 +157,7 @@ public final class NativeMetalView: NSView {
     
     deinit {
         stopDisplayLink()
+        NotificationCenter.default.removeObserver(self)
         if let obs = settingsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -189,18 +200,26 @@ public final class NativeMetalView: NSView {
         layer.contentsScale = scale
         layer.drawableSize = convertToBacking(bounds).size
         
-        self.layer = layer
+        if usesPlainSystemLayer {
+            playbackSignposter.emitEvent("Plain System Presenter Host Active")
+            let host = CALayer()
+            host.backgroundColor = CGColor(gray: 0, alpha: 1)
+            host.isOpaque = true
+            self.layer = host
+        } else {
+            self.layer = layer
+        }
         self.metalLayer = layer
         self.canDrawSubviewsIntoLayer = false
 
-        // Ultra-low-power AVSampleBufferDisplayLayer direct hardware scanout target
+        // System video presentation layer.
         let sbdl = AVSampleBufferDisplayLayer()
-        sbdl.preventsDisplaySleepDuringVideoPlayback = true
+        sbdl.preventsDisplaySleepDuringVideoPlayback = false
         sbdl.videoGravity = .resizeAspect
         sbdl.isOpaque = true
         sbdl.frame = bounds
         sbdl.contentsScale = scale
-        layer.addSublayer(sbdl)
+        if !usesPlainSystemLayer { layer.addSublayer(sbdl) }
         self.sampleBufferDisplayLayer = sbdl
         displayReceiver = displaySynchronizer.sampleBufferReceiver(adding: sbdl.sampleBufferRenderer)
         displaySynchronizer.setRate(1, time: .zero)
@@ -214,6 +233,7 @@ public final class NativeMetalView: NSView {
                 // Avoid redundant rendering if display link is already actively ticking
                 if self.renderer?.currentBuffer == nil {
                     self.lastEnqueuedBuffer = nil
+                    self.displaySleep.setActive(false)
                     self.formatDescription = nil
                     self.flushDirectDisplay(removingDisplayedImage: true)
                 }
@@ -228,6 +248,19 @@ public final class NativeMetalView: NSView {
     private func updatePresentationEngineLayers() {
         let isDirect = (SettingsManager.shared.effectivePresentationEngine == .directHardwareScanout)
         sampleBufferDisplayLayer?.isHidden = !isDirect
+        guard usesPlainSystemLayer, let host = layer,
+              let systemLayer = sampleBufferDisplayLayer, let metalLayer else { return }
+
+        // Keep the inactive presenter detached so the experiment isolates layer
+        // composition without changing timing, decode, or frame selection.
+        let activeLayer: CALayer = isDirect ? systemLayer : metalLayer
+        let inactiveLayer: CALayer = isDirect ? metalLayer : systemLayer
+        guard activeLayer.superlayer !== host else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        inactiveLayer.removeFromSuperlayer()
+        host.addSublayer(activeLayer)
+        CATransaction.commit()
     }
 
     public override var isOpaque: Bool {
@@ -254,6 +287,13 @@ public final class NativeMetalView: NSView {
     
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowOcclusionDidChange(_:)),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
+        }
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         metalLayer?.frame = bounds
         metalLayer?.contentsScale = scale
@@ -268,8 +308,31 @@ public final class NativeMetalView: NSView {
         } else {
             stopDisplayLink()
         }
+        presentationVisibilityDidChange()
     }
     
+    public override func viewDidHide() {
+        super.viewDidHide()
+        presentationVisibilityDidChange()
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        presentationVisibilityDidChange()
+    }
+
+    @objc private func windowOcclusionDidChange(_ notification: Notification) {
+        presentationVisibilityDidChange()
+    }
+
+    private func presentationVisibilityDidChange() {
+        let visible = isVideoPresentationVisible
+        displaySleep.setActive(isPlaying && visible && currentBuffer != nil)
+        if visible && !isPlaying && needsRender {
+            renderNow()
+        }
+    }
+
     public override func layout() {
         super.layout()
         updateLayerGeometry()
@@ -312,6 +375,7 @@ public final class NativeMetalView: NSView {
         videoFrameRate = fps
         if isPlaying { updateFrameRateCadence() }
         displayLink?.isPaused = !isPlaying
+        presentationVisibilityDidChange()
     }
 
     private func updateFrameRateCadence() {
@@ -390,15 +454,13 @@ public final class NativeMetalView: NSView {
         }
         if let sbdl = sampleBufferDisplayLayer {
             sbdl.isOpaque = true
-            sbdl.preventsDisplaySleepDuringVideoPlayback = true
             sbdl.videoGravity = .resizeAspect
             sbdl.frame = bounds
             sbdl.contentsScale = scale
-            let isDirect = (settings.effectivePresentationEngine == .directHardwareScanout)
-            sbdl.isHidden = !isDirect
-            if !isDirect {
-                flushDirectDisplay()
-            }
+        }
+        updatePresentationEngineLayers()
+        if sampleBufferDisplayLayer?.isHidden == true {
+            flushDirectDisplay()
         }
         updateFrameRateCadence()
         needsRender = true
@@ -423,12 +485,13 @@ public final class NativeMetalView: NSView {
         guard nextBuffer != nil || needsRender else { return }
         // Keep the playback clock and decoder draining while the window is covered.
         // Retain the latest frame so restoring visibility can redraw immediately.
-        guard window?.occlusionState.contains(.visible) == true else {
+        guard isVideoPresentationVisible else {
             if let nextBuffer { renderer?.setBufferForDisplay(nextBuffer) }
             needsRender = true
             return
         }
         let buffer = nextBuffer ?? currentBuffer
+        displaySleep.setActive(isPlaying && buffer != nil)
         needsRender = false
         if sampleBufferDisplayLayer?.isHidden == false {
             if let buffer { presentDirectHardwareBuffer(buffer) }
@@ -440,6 +503,10 @@ public final class NativeMetalView: NSView {
 
     /// Redraws a paused frame after a seek, resize, or presentation setting change.
     public func renderNow() {
+        guard window == nil || isVideoPresentationVisible else {
+            needsRender = true
+            return
+        }
         needsRender = false
         if sampleBufferDisplayLayer?.isHidden == false {
             if let buffer = currentBuffer { presentDirectHardwareBuffer(buffer) }

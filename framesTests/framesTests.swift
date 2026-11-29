@@ -22,6 +22,59 @@ final class FramesTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testFileOpenQueueKeepsOrderAndRejectsStaleDrop() {
+        let queue = FileOpenQueue()
+        let first = URL(fileURLWithPath: "/tmp/first.mp4")
+        let second = URL(fileURLWithPath: "/tmp/second.mp4")
+        let third = URL(fileURLWithPath: "/tmp/third.mp4")
+
+        let staleIntent = queue.beginOpen()
+        queue.submit([first, second, third])
+        queue.submit([third], intent: staleIntent)
+        XCTAssertEqual(queue.takePending(), [first, second, third])
+        XCTAssertTrue(queue.takePending().isEmpty)
+
+        queue.setUpcoming([first, second, third])
+        XCTAssertTrue(queue.hasUpcoming)
+        XCTAssertEqual(queue.next(), first)
+        XCTAssertEqual(queue.next(), second)
+        XCTAssertEqual(queue.next(), third)
+        XCTAssertFalse(queue.hasUpcoming)
+        XCTAssertNil(queue.next())
+
+        queue.setUpcoming([first])
+        queue.clear()
+        XCTAssertFalse(queue.hasUpcoming)
+    }
+
+    func testMixedFileOpenPreservesSidecarThroughNativeTrackDiscovery() async throws {
+        let movie = try XCTUnwrap(resolveTestMediaURL())
+        let subtitle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
+        try "1\n00:00:00,100 --> 00:00:01,000\nExternal cue\n".write(
+            to: subtitle, atomically: true, encoding: .utf8
+        )
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: subtitle)
+        }
+        let batch = await Task.detached { PreparedFileOpen(urls: [subtitle, movie]) }.value
+        XCTAssertEqual(batch.media, [movie])
+        let sidecar = try XCTUnwrap(batch.subtitles.first)
+        XCTAssertEqual(sidecar.cues.first?.text, "External cue")
+        engine.loadMedia(from: movie, autoPlay: false)
+        engine.addExternalSubtitleTrack(sidecar)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while engine.duration <= 0 && engine.playbackError == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertGreaterThan(engine.duration, 0)
+        XCTAssertTrue(engine.availableSubtitleTracks.contains { $0.id == sidecar.id })
+        XCTAssertEqual(engine.selectedSubtitleTrack.id, sidecar.id)
+    }
+
     func testLatestSeekWinsAfterRapidFileSwitch() async throws {
         let first = try XCTUnwrap(resolveTestMediaURL())
         let second = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
@@ -47,6 +100,147 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(engine.nativePipeline.currentURL, second)
         XCTAssertEqual(engine.currentTime, 1.25, accuracy: 0.05)
         XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testISOSystemPlayerExperimentPreservesPausedResume() async throws {
+        let key = "FRAMES_EXPERIMENT_SYSTEM_PLAYER"
+        let previous = ProcessInfo.processInfo.environment[key]
+        setenv(key, "1", 1)
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: try XCTUnwrap(resolveTestMediaURL()), initialSeekTime: 1, autoPlay: false)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while (engine.player.currentItem?.status != .readyToPlay || abs(engine.player.currentTime().seconds - 1) > 0.05),
+              engine.playbackError == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertEqual(engine.player.currentItem?.status, .readyToPlay)
+        XCTAssertEqual(engine.player.currentTime().seconds, 1, accuracy: 0.05)
+        XCTAssertFalse(engine.isNativePipelineActive)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertNil(engine.nativePipeline.renderer)
+    }
+
+    func testDirectoryIsRejectedWithoutPlaybackError() async throws {
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: FileManager.default.temporaryDirectory)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while engine.currentURL != nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.currentURL)
+        XCTAssertNil(engine.playbackError)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testOverlappingSubtitleRemainsVisibleAfterShortCueEnds() {
+        let engine = VideoPlayerEngine()
+        engine.selectedSubtitleTrack = SubtitleTrack(id: "overlap", title: "Overlap", cues: [
+            SubtitleCue(startTime: 1, endTime: 5, text: "Long line"),
+            SubtitleCue(startTime: 2, endTime: 3, text: "Short line")
+        ])
+        engine.updateActiveSubtitle(at: 2.5)
+        XCTAssertEqual(engine.activeSubtitleText, "Long line\nShort line")
+        engine.updateActiveSubtitle(at: 4)
+        XCTAssertEqual(engine.activeSubtitleText, "Long line")
+        engine.updateActiveSubtitle(at: 6)
+        XCTAssertEqual(engine.activeSubtitleText, "")
+    }
+
+    func testNativeSubtitleCuesStaySortedAfterBackwardSeek() {
+        var track = SubtitleTrack(id: "embedded", title: "Embedded")
+        track.insertCue(SubtitleCue(startTime: 9, endTime: 10, text: "Later"))
+        track.insertCue(SubtitleCue(startTime: 1, endTime: 1.04, text: "First"))
+        track.insertCue(SubtitleCue(startTime: 1.05, endTime: 2, text: "Second"))
+        track.insertCue(SubtitleCue(startTime: 1, endTime: 1.04, text: "First"))
+        XCTAssertEqual(track.cues.map(\.text), ["First", "Second", "Later"])
+    }
+
+    func testASSDialoguePreservesCommasAndSkipsDrawings() throws {
+        let input = #"""
+        [Script Info]
+        ScriptType: v4.00+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.25,0:00:02.50,Default,,0,0,0,,{\i1}Hello, Mac!\NSecond line
+        Dialogue: 0,0:00:02.50,0:00:03.00,Default,,0,0,0,,{\p1}m 0 0 l 8 8
+        Dialogue: 0,0:00:04.00,0:00:03.00,Default,,0,0,0,,Invalid interval
+        """#
+        let cues = SubtitleParser.parse(content: input)
+        XCTAssertEqual(cues.count, 1)
+        let cue = try XCTUnwrap(cues.first)
+        XCTAssertEqual(cue.startTime, 1.25, accuracy: 0.001)
+        XCTAssertEqual(cue.endTime, 2.50, accuracy: 0.001)
+        XCTAssertEqual(cue.text, "Hello, Mac!\nSecond line")
+    }
+
+    func testAudioOnlyFileLoadsThroughSystemPlayer() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for frame in 0..<Int(buffer.frameLength) {
+            samples[frame] = Float(sin(2 * Double.pi * 440 * Double(frame) / 48_000)) * 0.25
+        }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+
+        engine.loadMedia(from: url, autoPlay: false)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while engine.duration == 0, engine.playbackError == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertNil(engine.playbackError)
+        XCTAssertEqual(engine.duration, 1, accuracy: 0.01)
+        XCTAssertNil(engine.nativePipeline.renderer, "Audio-only open must not initialize Metal")
+        XCTAssertFalse(engine.isNativePipelineActive)
+        XCTAssertFalse(engine.isPlaying)
+
+        let item = try XCTUnwrap(engine.player.currentItem)
+        let failure = NSError(domain: "FramesTests", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Audio output stopped unexpectedly."
+        ])
+        NotificationCenter.default.post(
+            name: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: failure]
+        )
+        let failureDeadline = clock.now + .seconds(2)
+        while engine.playbackError == nil, clock.now < failureDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.playbackError, failure.localizedDescription)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.isBuffering)
+
+        let video = try XCTUnwrap(resolveTestMediaURL())
+        engine.loadMedia(from: video, autoPlay: false)
+        let renderDeadline = clock.now + .seconds(5)
+        while engine.nativePipeline.renderer == nil, clock.now < renderDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(engine.nativePipeline.renderer)
+        engine.loadMedia(from: url, autoPlay: false)
+        XCTAssertNil(engine.nativePipeline.renderer, "Switching to audio must release the native renderer")
     }
 
     func testPlaybackIntentCanChangeDuringNativeLoad() async throws {
@@ -275,8 +469,29 @@ final class FramesTests: XCTestCase {
         XCTAssertTrue(engine.isPlaying, "Engine must report isPlaying == true")
         XCTAssertFalse(engine.hasEnded, "Engine must not report hasEnded == true")
 
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertGreaterThanOrEqual(engine.currentTime, 0.0, "Current playback time must be non-negative")
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        if engine.isNativePipelineActive {
+            var firstFrame: CVPixelBuffer?
+            var receivedSecondFrame = false
+            while !receivedSecondFrame, clock.now < deadline {
+                if let frame = engine.nativePipeline.nextFrameForDisplay() {
+                    if let firstFrame {
+                        receivedSecondFrame = firstFrame !== frame
+                    } else {
+                        firstFrame = frame
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(receivedSecondFrame, "The native presenter must receive successive decoded frames")
+        } else {
+            let initialPlaybackTime = engine.currentTime
+            while engine.currentTime <= initialPlaybackTime, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(engine.currentTime, initialPlaybackTime, "Playback clock must advance")
+        }
 
         // 3. Precision Seeking & Scrubbing
         print("[SmokeTest] Step 3: Precision seeking & timeline scrubbing...")
@@ -468,6 +683,128 @@ final class FramesTests: XCTestCase {
     /// - EOF handling with zero duration, NaN duration, negative duration
     /// - Stream truncation and empty packet buffers
     /// - Verifies markPlaybackEnded() terminates cleanly without UI freezes or infinite 30ms sleep loops
+    func testNativeOpenUsesAlternateWhenPreferredAudioIsUnsupported() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/audio-tail.mov")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        try await Task.detached {
+            let asset = AVURLAsset(url: fixture)
+            let composition = AVMutableComposition()
+            for type in [AVMediaType.video, .audio, .audio] {
+                let sourceTracks = try await asset.loadTracks(withMediaType: type)
+                let source = try XCTUnwrap(sourceTracks.first)
+                let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: type,
+                                                                     preferredTrackID: kCMPersistentTrackID_Invalid))
+                try track.insertTimeRange(try await source.load(.timeRange), of: source, at: .zero)
+            }
+            let exporter = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+            try await exporter.export(to: url, as: .mov)
+            var movie = try Data(contentsOf: url)
+            let pcmEntry = Data("lpcm".utf8)
+            let firstAudioEntry = try XCTUnwrap(movie.range(of: pcmEntry))
+            XCTAssertNotNil(movie.range(of: pcmEntry, in: firstAudioEntry.upperBound..<movie.endIndex))
+            movie.replaceSubrange(firstAudioEntry, with: Data("xpcm".utf8))
+            try movie.write(to: url, options: .atomic)
+        }.value
+
+        engine.loadMedia(from: url, autoPlay: false)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while engine.selectedAudioTrack == nil, engine.playbackError == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertNil(engine.playbackError)
+        XCTAssertEqual(engine.availableAudioTracks.count, 2)
+        XCTAssertEqual(engine.selectedAudioTrack?.id, engine.availableAudioTracks.last?.id)
+        XCTAssertNotNil(engine.audioTrackSelectionError)
+
+        let unsupported = try XCTUnwrap(engine.availableAudioTracks.first)
+        let selected = engine.selectedAudioTrack?.id
+        engine.selectAudioTrack(unsupported)
+        let switchDeadline = clock.now + .seconds(5)
+        while engine.audioTrackSelectionError == nil, clock.now < switchDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(engine.audioTrackSelectionError)
+        XCTAssertEqual(engine.selectedAudioTrack?.id, selected)
+        XCTAssertEqual(engine.nativePipeline.activeAudioTrackNumber, engine.availableAudioTracks.last?.trackNumber)
+    }
+
+    func testQuickTimePCMPacketsCoalesceWhilePreservingTimingAndFileOrder() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/audio-tail.mov")
+        let demuxer = try MP4Demuxer(url: fixture)
+        defer { demuxer.close() }
+        let audio = try XCTUnwrap(demuxer.audioTracks.first)
+        XCTAssertEqual(audio.sampleRate, 48_000)
+
+        var lastOffset: UInt64 = 0
+        var totalSamples = 0
+        var packetCount = 0
+        while let packet = try demuxer.nextPacket() {
+            XCTAssertGreaterThanOrEqual(packet.fileOffset, lastOffset)
+            lastOffset = packet.fileOffset
+            guard packet.trackNumber == audio.trackNumber else { continue }
+            let sampleCount = packet.data.count / 4
+            XCTAssertEqual(packet.pts, Double(totalSamples) / 48_000, accuracy: 0.000001)
+            XCTAssertEqual(packet.duration ?? 0, Double(sampleCount) / 48_000, accuracy: 0.000001)
+            totalSamples += sampleCount
+            packetCount += 1
+        }
+        XCTAssertEqual(totalSamples, 187_200)
+        XCTAssertLessThan(packetCount, 500)
+    }
+
+    func testNativePlaybackDrainsAudioAfterLastPictureWithSpeedChange() async throws {
+        try await verifyNativeAudioTail(changeSpeed: true)
+        try await verifyNativeAudioTail(changeSpeed: false)
+    }
+
+    private func verifyNativeAudioTail(changeSpeed: Bool) async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/audio-tail.mov")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(pipeline.demuxedAudioTracks.count, 1)
+        XCTAssertEqual(pipeline.duration, 3.9, accuracy: 0.02)
+
+        let clock = ContinuousClock()
+        let started = clock.now
+        var endedAt: ContinuousClock.Instant?
+        pipeline.onPlaybackEnded = { endedAt = clock.now }
+        pipeline.play()
+        var speedChange: (instant: ContinuousClock.Instant, position: Double)?
+        while endedAt == nil, clock.now < started + .seconds(8) {
+            _ = pipeline.nextFrameForDisplay()
+            if changeSpeed, speedChange == nil, pipeline.currentTime >= 2 {
+                speedChange = (clock.now, pipeline.currentTime)
+                pipeline.setPlaybackRate(2)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let ended = try XCTUnwrap(endedAt, "time=\(pipeline.currentTime), eof=\(pipeline.isDemuxerEOF), frames=\(pipeline.frameQueue.count), packets=\(pipeline.packetChunkBuffer.count)")
+        if changeSpeed {
+            let change = try XCTUnwrap(speedChange)
+            let remainingAtDoubleSpeed = max(0, (3.8 - change.position) / 2)
+            XCTAssertGreaterThanOrEqual(change.instant.duration(to: ended),
+                                         .seconds(max(0, remainingAtDoubleSpeed - 0.1)),
+                                         "EOF must allow the trailing audio after a rate change")
+        } else {
+            XCTAssertGreaterThanOrEqual(started.duration(to: ended), .milliseconds(3_800),
+                                        "EOF must allow the trailing audio at normal speed")
+        }
+    }
+
     func testAdversarialZeroDurationAndEOFHandling() async throws {
         guard let mediaURL = resolveTestMediaURL() else {
             XCTFail("Unable to locate test media asset for adversarial EOF test.")
@@ -492,9 +829,10 @@ final class FramesTests: XCTestCase {
         pipeline.packetChunkBuffer.removeAll()
         pipeline.isDemuxerEOF = true
 
-        // Call nextFrameForDisplay() to trigger EOF state transition
-        let frameAfterEOF = pipeline.nextFrameForDisplay()
-        XCTAssertNil(frameAfterEOF, "No frame should be returned after stream EOF")
+        // Demux EOF is provisional until the feeder finishes its output drain.
+        XCTAssertNil(pipeline.nextFrameForDisplay())
+        XCTAssertEqual(eofCallbackCount, 0)
+        pipeline.markPlaybackEnded()
         XCTAssertEqual(pipeline.state, .paused, "Pipeline must transition to .paused upon reaching EOF")
         XCTAssertEqual(eofCallbackCount, 1, "onPlaybackEnded callback must fire exactly once")
 

@@ -659,25 +659,7 @@ public struct FramesCommandPalette: View {
                 keywords: ["snapshot", "screenshot", "capture", "photo", "image", "frame", "save"],
                 group: playbackGroup
             ) {
-                if let currentURL = engine.currentURL {
-                    do {
-                        let metadata = try FrameCaptureEngine.shared.saveFrame(
-                            pixelBuffer: engine.currentFrameBuffer,
-                            videoTitle: currentURL.deletingPathExtension().lastPathComponent,
-                            timestampSeconds: engine.currentTime
-                        )
-                        NotificationCenter.default.post(
-                            name: Notification.Name("FramesSnapshotCapturedNotification"),
-                            object: metadata
-                        )
-                    } catch {
-                        NSLog("Frames: failed to capture snapshot: %@", error.localizedDescription)
-                        NotificationCenter.default.post(
-                            name: .snapshotFailedNotification,
-                            object: error.localizedDescription
-                        )
-                    }
-                }
+                Task { @MainActor in await engine.captureSnapshot() }
             })
 
             items.append(PaletteCommand(

@@ -12,7 +12,10 @@ import CoreMedia
 import CoreVideo
 import QuartzCore
 import Combine
+import os
 import os.lock
+
+nonisolated let playbackSignposter = OSSignposter(subsystem: "whoavidwivedi.frames", category: "Playback")
 
 // MARK: - Lock-Free Cache-Aligned SPSC Frame Queue (128-byte Apple Silicon Cache Lines)
 
@@ -43,6 +46,9 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
     private var customMaxCount: Int? = nil
     private var _nominalFrameDuration: Double = 1.0 / 30.0
     private var minimumAcceptedPTS = -Double.infinity
+    private var largestSurfaceBytes = 0
+    private static let decodedOutputBudgetBytes = 128 * 1024 * 1024
+    private static let minimumOutputHeadroom = 4
     
     public var onHeadroomAvailable: (@Sendable () -> Void)?
     
@@ -120,6 +126,21 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
         return head >= tail ? Int(head - tail) : 0
     }
     
+    /// The feeder defers compressed packets at this threshold. Decoder callbacks
+    /// can still complete, preserving reorder and avoiding output drops.
+    var isAtFeederLimit: Bool {
+        let countLimit = maxCount
+        os_unfair_lock_lock(&queueLock)
+        defer { os_unfair_lock_unlock(&queueLock) }
+        return producerHead.pointee - consumerTail.pointee >= UInt64(feederLimit(countLimit))
+    }
+
+    private func feederLimit(_ countLimit: Int) -> Int {
+        guard largestSurfaceBytes > 0 else { return max(1, countLimit) }
+        let budgetLimit = Self.decodedOutputBudgetBytes / largestSurfaceBytes
+        return max(1, min(countLimit, max(Self.minimumOutputHeadroom, budgetLimit)))
+    }
+
     public func setNominalFrameDuration(_ duration: Double) {
         os_unfair_lock_lock(&configLock)
         defer { os_unfair_lock_unlock(&configLock) }
@@ -197,6 +218,7 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
         
         let slot = Int(insertIndex & UInt64(Self.ringMask))
         storage[slot] = frame
+        largestSurfaceBytes = max(largestSurfaceBytes, CVPixelBufferGetDataSize(frame.pixelBuffer))
         
         // In sorted display order, derive accurate frame cadence from adjacent frames
         if frame.duration <= 0.001 && abs(nominal - (1.0 / 30.0)) < 0.0001 {
@@ -277,7 +299,7 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
         
         var result: (buffer: CVPixelBuffer, pts: Double)? = nil
         
-        let queueCapacity = max(1, maxCount)
+        let countLimit = maxCount
 
         os_unfair_lock_lock(&queueLock)
         
@@ -285,7 +307,8 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
         let head = producerHead.pointee
         // Only signal when this dequeue relieves saturation. Signaling on every
         // frame made the feeder wake, find no work and spin on the semaphore.
-        let wasFull = (head - tail) >= UInt64(queueCapacity)
+        let initialTail = tail
+        let wasFull = (head - tail) >= UInt64(feederLimit(countLimit))
         
         if head > tail {
             // Discard stale frames lagging behind masterClock by dynamic frame-rate-aware threshold.
@@ -323,9 +346,11 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
             }
         }
         
+        let finalTail = consumerTail.pointee
+        let releasedHeadroom = finalTail > initialTail && head - finalTail < UInt64(feederLimit(countLimit))
         os_unfair_lock_unlock(&queueLock)
         
-        if wasFull && (result != nil || consumerTail.pointee > tail), let cb = onHeadroomAvailable {
+        if wasFull && releasedHeadroom, let cb = onHeadroomAvailable {
             cb()
         }
         
@@ -347,6 +372,7 @@ nonisolated public final class FrameQueue: @unchecked Sendable {
         consumerCachedHead.pointee = head
         producerCachedTail.pointee = head
         producerLastPTS.pointee = -1.0
+        largestSurfaceBytes = 0
         headroomCallback = onHeadroomAvailable
         os_unfair_lock_unlock(&queueLock)
         
@@ -390,7 +416,7 @@ nonisolated private final class ActiveMediaRouting: @unchecked Sendable {
     private var _audioEngine: AudioEngineBridge?
     private var _activeAudioTrackNumber: UInt64?
     private var _activeSubtitleTrackNumber: UInt64?
-    private var _playbackRate: Float = 1.0
+    private var progressAnchor = (mediaTime: 0.0, hostTime: 0.0, rate: Float(1))
 
     func updateAudio(engine: AudioEngineBridge?, trackNumber: UInt64?) {
         os_unfair_lock_lock(&lock)
@@ -405,16 +431,16 @@ nonisolated private final class ActiveMediaRouting: @unchecked Sendable {
         _activeSubtitleTrackNumber = trackNumber
     }
 
-    func setPlaybackRate(_ rate: Float) {
+    func setProgressAnchor(mediaTime: Double, hostTime: Double, rate: Float) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        _playbackRate = rate
+        progressAnchor = (mediaTime, hostTime, rate)
     }
 
-    var playbackRate: Float {
+    func estimatedMediaTime(at hostTime: Double) -> Double {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        return _playbackRate
+        return progressAnchor.mediaTime + (hostTime - progressAnchor.hostTime) * Double(progressAnchor.rate)
     }
 
     var currentAudioEngine: AudioEngineBridge? {
@@ -518,10 +544,12 @@ nonisolated public final class FeederTaskController: @unchecked Sendable {
     }
     
     func waitForHeadroom(timeoutMs: Int = 50) {
-        // Drain any stale accumulated signals from unblocked dequeues so we actually sleep for new headroom
-        while semaphore.wait(timeout: .now()) == .success {}
         guard !isCancelled else { return }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs))
+        // A dequeue may signal between the feeder's saturation check and this
+        // wait. Consume that signal before coalescing redundant wakeups.
+        if semaphore.wait(timeout: .now() + .milliseconds(timeoutMs)) == .success {
+            while semaphore.wait(timeout: .now()) == .success {}
+        }
     }
 }
 
@@ -556,7 +584,7 @@ public final class PlaybackPipeline: ObservableObject {
     private var videoDecoder: VideoToolboxDecoder?
     private var decoderFrameHandlerGate: DecoderFrameHandlerGate?
     private var audioEngine: AudioEngineBridge?
-    public let renderer: MetalVideoRenderer?
+    public private(set) var renderer: MetalVideoRenderer?
 
     // Multi-Track Audio & Subtitle State
     private let routing = ActiveMediaRouting()
@@ -574,7 +602,7 @@ public final class PlaybackPipeline: ObservableObject {
     }
     @Published public private(set) var activeAudioTrackNumber: UInt64?
     @Published public private(set) var activeSubtitleTrackNumber: UInt64?
-    public var onSubtitleCue: (@MainActor @Sendable (SubtitleCue) -> Void)?
+    public var onSubtitleCue: (@MainActor @Sendable (UInt64, SubtitleCue) -> Void)?
 
     public var selectedVideoTrack: DemuxedTrack? { videoDecoder?.track }
 
@@ -629,11 +657,19 @@ public final class PlaybackPipeline: ObservableObject {
     private let feederQueue = DispatchQueue(label: "com.frames.playback.feeder", qos: .utility)
     public private(set) var feederTask: FeederTaskController?
     public private(set) var scrubTask: Task<Void, Never>?
-    private var pendingScrubTarget: Double?
+    private var scrubWakeup: AsyncStream<Void>.Continuation?
+    private var pendingScrubTarget: Double? {
+        didSet {
+            if pendingScrubTarget != nil { scrubWakeup?.yield() }
+        }
+    }
     private var isScrubbingActive: Bool = false
     private var scrubGeneration = 0
     private var scrubResumeOnExit = false
     private var scrubResiduePending: Bool = false
+    private var frameStepTask: Task<Void, Never>?
+    private var pendingFrameSteps = 0
+    private var needsSeekAfterFrameStep = false
     private var audioSwitchTask: Task<Void, Never>?
     private var pendingAudioTrackNumber: UInt64?
     private var loadToken: UInt64 = 0
@@ -667,8 +703,14 @@ public final class PlaybackPipeline: ObservableObject {
     
     // MARK: - Lifecycle
     
-    public init() {
-        self.renderer = MetalVideoRenderer()
+    public init() {}
+
+    func prepareRenderer() {
+        if renderer == nil { renderer = MetalVideoRenderer() }
+    }
+
+    func releaseRenderer() {
+        renderer = nil
     }
     
     deinit {
@@ -706,23 +748,29 @@ public final class PlaybackPipeline: ObservableObject {
         let decoder: VideoToolboxDecoder
         let audioEngine: AudioEngineBridge?
         let audioTrackNumber: UInt64?
+        let preferredAudioTrackNumber: UInt64?
     }
 
-    /// Opens the container, spins up VideoToolbox and CoreAudio. Blocking work, safe off-main.
-    nonisolated static func prepare(url: URL, preferredAudioLanguage pref: String, playbackRate: Float) throws -> PreparedPlayback {
-        let containerType = probeContainerType(at: url)
-        let demuxer: any MediaDemuxer
+    private nonisolated static func openDemuxer(url: URL, containerType: ContainerType) throws -> any MediaDemuxer {
         do {
             switch containerType {
-            case .mp4: demuxer = try MP4Demuxer(url: url)
-            case .matroska: demuxer = try MatroskaDemuxer(url: url)
-            case .avi: demuxer = try AVIDemuxer(url: url)
-            case .ivf: demuxer = try IVFDemuxer(url: url)
+            case .mp4: return try MP4Demuxer(url: url)
+            case .matroska: return try MatroskaDemuxer(url: url)
+            case .avi: return try AVIDemuxer(url: url)
+            case .ivf: return try IVFDemuxer(url: url)
             case .unknown: throw PlaybackLoadError.unsupportedContainer
             }
         } catch {
             throw PlaybackLoadError.demuxFailed(error)
         }
+    }
+
+    /// Opens the container, spins up VideoToolbox and CoreAudio. Blocking work, safe off-main.
+    nonisolated static func prepare(url: URL, preferredAudioLanguage pref: String, playbackRate: Float, containerType: ContainerType? = nil) throws -> PreparedPlayback {
+        let preparation = playbackSignposter.beginInterval("Prepare Native Playback")
+        defer { playbackSignposter.endInterval("Prepare Native Playback", preparation) }
+        let containerType = containerType ?? probeContainerType(at: url)
+        let demuxer = try openDemuxer(url: url, containerType: containerType)
 
         let decoder = try demuxer.videoTracks.lazy.compactMap { track -> VideoToolboxDecoder? in
             guard let candidate = VideoToolboxDecoder(track: track) else { return nil }
@@ -756,7 +804,8 @@ public final class PlaybackPipeline: ObservableObject {
             demuxer: demuxer,
             decoder: decoder,
             audioEngine: audioEngine,
-            audioTrackNumber: audioEngine?.track.trackNumber
+            audioTrackNumber: audioEngine?.track.trackNumber,
+            preferredAudioTrackNumber: preferred?.trackNumber
         )
     }
 
@@ -781,8 +830,10 @@ public final class PlaybackPipeline: ObservableObject {
     }
 
     /// Opens and prepares a media file asynchronously; heavy setup never runs on the main actor.
+    private var reportedFirstFrameDelivery = false
+
     @discardableResult
-    public func load(url: URL) async -> Bool {
+    public func load(url: URL, containerType: ContainerType? = nil) async -> Bool {
         let pref = SettingsManager.shared.defaultAudioLanguage
         let rate = playbackRate
         stopDeferringHeavyTeardown()
@@ -790,17 +841,19 @@ public final class PlaybackPipeline: ObservableObject {
         let token = loadToken
         resetClockTracker()
         isDemuxerEOF = false
+        reportedFirstFrameDelivery = false
         transition(to: .loading)
         currentURL = url
 
         do {
             let prepared = try await Task.detached(priority: .userInitiated) {
-                try Self.prepare(url: url, preferredAudioLanguage: pref, playbackRate: rate)
+                try Self.prepare(url: url, preferredAudioLanguage: pref, playbackRate: rate, containerType: containerType)
             }.value
             guard token == loadToken else {
-                prepared.audioEngine?.stop()
-                prepared.decoder.invalidate()
-                prepared.demuxer.close()
+                let retired = PlaybackSubsystems(audioEngine: prepared.audioEngine,
+                                                 videoDecoder: prepared.decoder,
+                                                 demuxer: prepared.demuxer)
+                Task.detached(priority: .utility) { retired.teardown() }
                 return false
             }
             return install(prepared, url: url)
@@ -820,6 +873,7 @@ public final class PlaybackPipeline: ObservableObject {
         resetClockTracker()
         self.isDemuxerEOF = false
 
+        reportedFirstFrameDelivery = false
         transition(to: .loading)
         self.currentURL = url
 
@@ -833,6 +887,7 @@ public final class PlaybackPipeline: ObservableObject {
     }
 
     private func install(_ prepared: PreparedPlayback, url: URL) -> Bool {
+        prepareRenderer()
         let demuxer = prepared.demuxer
         let videoTrack = prepared.decoder.track
 
@@ -911,6 +966,7 @@ public final class PlaybackPipeline: ObservableObject {
 
         self.audioEngine = prepared.audioEngine
         self.activeAudioTrackNumber = prepared.audioTrackNumber
+        self.preferredAudioTrackNumber = prepared.preferredAudioTrackNumber
         if let audio = prepared.audioEngine, let trackNumber = prepared.audioTrackNumber {
             routing.updateAudio(engine: audio, trackNumber: trackNumber)
         } else {
@@ -918,7 +974,6 @@ public final class PlaybackPipeline: ObservableObject {
         }
         self.activeSubtitleTrackNumber = nil
         routing.updateSubtitle(trackNumber: nil)
-        routing.setPlaybackRate(playbackRate)
 
         transition(to: .paused)
         return true
@@ -934,6 +989,10 @@ public final class PlaybackPipeline: ObservableObject {
     }
 
     // MARK: - Track Switching
+    private(set) var preferredAudioTrackNumber: UInt64?
+
+    var onAudioTrackSelection: ((UInt64, Bool) -> Void)?
+
     public func selectAudioTrack(trackNumber: UInt64) {
         guard let d = demuxer, let track = d.audioTracks.first(where: { $0.trackNumber == trackNumber }) else { return }
 
@@ -972,12 +1031,14 @@ public final class PlaybackPipeline: ObservableObject {
                 self.pendingAudioTrackNumber = nil
                 guard let newEngine else {
                     self.activeAudioTrackNumber = previousTrackNumber
+                    self.onAudioTrackSelection?(trackNumber, false)
                     return
                 }
 
                 newEngine.setVolume(previousVolume)
                 let resumeTime = self.currentPlaybackTime()
                 let oldEngine = self.audioEngine
+                oldEngine?.pause()
                 self.audioEngine = newEngine
                 self.activeAudioTrackNumber = trackNumber
                 self.routing.updateAudio(engine: newEngine, trackNumber: trackNumber)
@@ -991,6 +1052,7 @@ public final class PlaybackPipeline: ObservableObject {
                 if self.isPlaying {
                     newEngine.play()
                 }
+                self.onAudioTrackSelection?(trackNumber, true)
                 if let oldEngine {
                     Task.detached(priority: .utility) {
                         oldEngine.stop()
@@ -1010,7 +1072,7 @@ public final class PlaybackPipeline: ObservableObject {
         let now = CACurrentMediaTime()
         let current = currentPlaybackTime()
         self.playbackRate = clamped
-        routing.setPlaybackRate(clamped)
+        routing.setProgressAnchor(mediaTime: current, hostTime: now, rate: clamped)
         self.playbackStartPts = current
         self.playbackStartTime = now
         resetClockTracker()
@@ -1021,7 +1083,10 @@ public final class PlaybackPipeline: ObservableObject {
     
     public func play() {
         guard (state == .paused || state == .idle), let demuxer = demuxer else { return }
-        
+        cancelFrameStep()
+        let resumeAfterStep = needsSeekAfterFrameStep
+        needsSeekAfterFrameStep = false
+
         let gen = seekToken.next()
         self.isDemuxerEOF = false
         
@@ -1032,6 +1097,8 @@ public final class PlaybackPipeline: ObservableObject {
         // finish and hand off to the feeder instead of racing it.
         let scrubInFlight = scrubTask != nil
         scrubResumeOnExit = scrubInFlight
+        scrubWakeup?.finish()
+        scrubWakeup = nil
         
         if !scrubInFlight && wasScrubbing {
             frameQueue.reset(forSeek: currentTime)
@@ -1049,7 +1116,9 @@ public final class PlaybackPipeline: ObservableObject {
         audioEngine?.play()
         transition(to: .playing)
         
-        if !scrubInFlight {
+        if resumeAfterStep {
+            seek(to: currentTime)
+        } else if !scrubInFlight {
             startFeederTask(demuxer: demuxer, targetSeekTime: nil, generation: gen)
         }
     }
@@ -1105,6 +1174,8 @@ public final class PlaybackPipeline: ObservableObject {
         let demuxer: (any MediaDemuxer)?
 
         func teardown() {
+            let interval = playbackSignposter.beginInterval("Tear Down Native Playback")
+            defer { playbackSignposter.endInterval("Tear Down Native Playback", interval) }
             audioEngine?.stop()
             videoDecoder?.invalidate()
             demuxer?.close()
@@ -1113,6 +1184,8 @@ public final class PlaybackPipeline: ObservableObject {
 
     @discardableResult
     private func resetForStop() -> PlaybackSubsystems? {
+        cancelFrameStep()
+        needsSeekAfterFrameStep = false
         loadToken &+= 1
         isPlaying = false
         self.isDemuxerEOF = false
@@ -1132,6 +1205,7 @@ public final class PlaybackPipeline: ObservableObject {
         let subsystems = PlaybackSubsystems(audioEngine: audioEngine, videoDecoder: videoDecoder, demuxer: demuxer)
         routing.updateAudio(engine: nil, trackNumber: nil)
         activeAudioTrackNumber = nil
+        preferredAudioTrackNumber = nil
         audioEngine = nil
         videoDecoder = nil
         demuxer = nil
@@ -1154,8 +1228,122 @@ public final class PlaybackPipeline: ObservableObject {
         return subsystems
     }
     
+    func stepFrame(forward: Bool) {
+        guard !isPlaying, currentURL != nil, selectedVideoTrack != nil else { return }
+        pendingFrameSteps = max(-30, min(30, pendingFrameSteps + (forward ? 1 : -1)))
+        startNextFrameStep()
+    }
+
+    private func startNextFrameStep() {
+        guard frameStepTask == nil, pendingFrameSteps != 0,
+              let url = currentURL, let track = selectedVideoTrack else { return }
+        let forward = pendingFrameSteps > 0
+        pendingFrameSteps += forward ? -1 : 1
+        feederTask?.cancel()
+        scrubTask?.cancel()
+        _ = seekToken.next()
+        let shownPTS = renderer?.currentBuffer.flatMap {
+            CVBufferCopyAttachment($0, "FramesPTS" as CFString, nil) as? NSNumber
+        }?.doubleValue
+        let anchor = shownPTS ?? currentTime
+
+        frameStepTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                Self.findAdjacentFrame(url: url, track: track, anchor: anchor, forward: forward)
+            }
+            let frame = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, let self else { return }
+            frameStepTask = nil
+            guard !isPlaying, currentURL == url else { return }
+            guard let frame else {
+                pendingFrameSteps = 0
+                return
+            }
+            renderer?.updateFrame(frame.pixelBuffer)
+            currentTime = max(0, frame.pts)
+            needsSeekAfterFrameStep = true
+            onTimeUpdate?(currentTime)
+            startNextFrameStep()
+        }
+    }
+
+    private func cancelFrameStep() {
+        frameStepTask?.cancel()
+        frameStepTask = nil
+        pendingFrameSteps = 0
+    }
+
+    // Only one candidate surface is retained. Decode order can differ from presentation order.
+    private nonisolated static func findAdjacentFrame(
+        url: URL, track: DemuxedTrack, anchor: Double, forward: Bool
+    ) -> VideoToolboxDecoder.DecodedVideoFrame? {
+        guard anchor.isFinite, let demuxer = try? openDemuxer(url: url, containerType: probeContainerType(at: url))
+        else { return nil }
+        defer { demuxer.close() }
+        let starts = forward ? [anchor, max(0, anchor - 2)] : [max(0, anchor - 0.001), max(0, anchor - 2), max(0, anchor - 10)]
+        for start in starts {
+            guard !Task.isCancelled else { return nil }
+            let best = OSAllocatedUnfairLock<VideoToolboxDecoder.DecodedVideoFrame?>(initialState: nil)
+            guard let decoder = VideoToolboxDecoder(track: track, onFrame: { frame in
+                guard frame.pts.isFinite, forward ? frame.pts > anchor : frame.pts < anchor else { return }
+                best.withLock { candidate in
+                    if let current = candidate, forward ? current.pts <= frame.pts : current.pts >= frame.pts { return }
+                    candidate = frame
+                }
+            }) else { return nil }
+            demuxer.seek(to: start)
+            var laterKeyframes = 0
+            var bytes = 0
+            var completed = false
+            var startedAtKeyframe = false
+            for _ in 0..<1_024 {
+                guard !Task.isCancelled, bytes < 64 * 1024 * 1024 else { break }
+                let nextPacket: DemuxedPacket?
+                do {
+                    nextPacket = try demuxer.nextPacket()
+                } catch {
+                    break
+                }
+                guard let packet = nextPacket else {
+                    completed = true
+                    break
+                }
+                bytes += packet.data.count
+                guard packet.trackNumber == track.trackNumber else { continue }
+                if !startedAtKeyframe {
+                    guard packet.isKeyframe else { continue }
+                    // An approximate container seek can land after the anchor.
+                    // Try an earlier location rather than jumping over unknown frames.
+                    guard packet.pts <= anchor || anchor == 0 else { break }
+                    startedAtKeyframe = true
+                }
+                if packet.isKeyframe && packet.pts > anchor {
+                    laterKeyframes += 1
+                    if laterKeyframes > 1 {
+                        completed = true
+                        break
+                    }
+                }
+                if !decoder.hasSession && !decoder.bootstrap(from: packet) { continue }
+                _ = decoder.decode(packet: packet)
+                // Bound decoder output in flight even when a GOP spans many frames.
+                decoder.waitForFrames()
+            }
+            decoder.waitForFrames()
+            guard !Task.isCancelled else { return nil }
+            if completed, let frame = best.withLock({ $0 }) { return frame }
+        }
+        return nil
+    }
+
     /// Seeks to target timestamp with artifact-free GOP preroll decoding and scrub cache lookup.
     public func seek(to time: Double, isScrubbing: Bool = false) {
+        cancelFrameStep()
+        needsSeekAfterFrameStep = false
         guard let demuxer = demuxer else { return }
         
         let gen = seekToken.next()
@@ -1190,7 +1378,7 @@ public final class PlaybackPipeline: ObservableObject {
             }
 
             // 2. Continuous dedicated scrubbing loop (coalesces high-frequency slider drag events)
-            if scrubTask == nil {
+            if scrubTask == nil || scrubWakeup == nil {
                 startScrubTask(demuxer: demuxer)
             }
             return
@@ -1249,6 +1437,8 @@ public final class PlaybackPipeline: ObservableObject {
         isScrubbingActive = false
         pendingScrubTarget = nil
         scrubResumeOnExit = true
+        scrubWakeup?.finish()
+        scrubWakeup = nil
 
         // Audio was paused before the gesture started; line it up with the frame on screen.
         audioEngine?.seek(to: currentTime)
@@ -1267,6 +1457,7 @@ public final class PlaybackPipeline: ObservableObject {
     private func scrubTaskDidExit(generation: Int) {
         guard generation == scrubGeneration else { return }
         scrubTask = nil
+        scrubWakeup = nil
         scrubCacheGate.setEnabled(false)
         
         // Sanitize frame queue and packet chunk buffer immediately upon scrub task exit
@@ -1292,6 +1483,10 @@ public final class PlaybackPipeline: ObservableObject {
         let renderer = self.renderer
         let mediaGate = self.mediaGate
         
+        let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        scrubWakeup = wakeup
+        if pendingScrubTarget != nil { wakeup.yield() }
+
         scrubTask = Task.detached(priority: .userInitiated) { [weak self, weak demuxer] in
             guard let demuxer else { return }
 
@@ -1303,21 +1498,16 @@ public final class PlaybackPipeline: ObservableObject {
                 return try body()
             }
 
-            while !Task.isCancelled {
+            for await _ in wakeups {
+                guard !Task.isCancelled else { break }
                 let target = await MainActor.run { [weak self] () -> Double? in
-                    guard let self, self.isScrubbingActive else { return nil }
-                    let t = self.pendingScrubTarget
+                    guard let self, self.isScrubbingActive, self.scrubGeneration == generation else { return nil }
+                    let latest = self.pendingScrubTarget
                     self.pendingScrubTarget = nil
-                    return t
+                    return latest
                 }
-                
-                guard let targetPTS = target else {
-                    let stillActive = await MainActor.run { [weak self] in self?.isScrubbingActive ?? false }
-                    if !stillActive { break }
-                    try? await Task.sleep(nanoseconds: 8_000_000) // 8ms poll for next scrub movement
-                    continue
-                }
-                
+                guard let targetPTS = target else { continue }
+
                 // Jump directly to the nearest keyframe cluster in O(log N) time
                 withGate { demuxer.seek(to: targetPTS) }
                 
@@ -1408,21 +1598,21 @@ public final class PlaybackPipeline: ObservableObject {
                     onTimeUpdate?(masterClock)
                 }
 
-                if duration > 0 && masterClock >= duration {
-                    markPlaybackEnded()
-                    return nil
-                }
             } else {
                 masterClock = currentTime
             }
             
             guard let (frame, _) = frameQueue.dequeueNext(forMasterClock: masterClock, frameDuration: nominalFrameDuration) else {
-                if isPlaying && isDemuxerEOF && packetChunkBuffer.isEmpty && frameQueue.count == 0 {
-                    markPlaybackEnded()
-                }
                 return nil
             }
             
+            if !reportedFirstFrameDelivery {
+                reportedFirstFrameDelivery = true
+                let pixelFormat = CVPixelBufferGetPixelFormatType(frame)
+                let surfaceBacked = CVPixelBufferGetIOSurface(frame) != nil
+                playbackSignposter.emitEvent("First Native Frame Delivered",
+                                             "pixelFormat=\(pixelFormat, privacy: .public) surfaceBacked=\(surfaceBacked, privacy: .public)")
+            }
             return frame
         }
     }
@@ -1506,6 +1696,7 @@ public final class PlaybackPipeline: ObservableObject {
         }
         
         let demuxerEOF = self.demuxerEOF
+        routing.setProgressAnchor(mediaTime: playbackStartPts, hostTime: playbackStartTime, rate: playbackRate)
         feederQueue.async { [weak self, weak demuxer] in
             _ = pthread_set_qos_class_np(pthread_self(), QOS_CLASS_UTILITY, 0)
             guard let demuxer = demuxer else { return }
@@ -1560,7 +1751,8 @@ public final class PlaybackPipeline: ObservableObject {
                                     let cue = SubtitleCue(startTime: packet.pts, endTime: packet.pts + dur, text: clean)
                                     if let onSubCue = onSubCue {
                                         Task { @MainActor in
-                                            onSubCue(cue)
+                                            guard token.isCurrent(generation), !controller.isCancelled else { return }
+                                            onSubCue(subNum, cue)
                                         }
                                     }
                                 }
@@ -1593,23 +1785,20 @@ public final class PlaybackPipeline: ObservableObject {
             var eofDrainCompleted = false
 
             while isCurrentGen() {
-                let videoBuffered = q.count >= q.maxCount
+                let videoBuffered = q.isAtFeederLimit
                 let activeAudio = routing.currentAudioEngine
-                let audioHasHeadroom = activeAudio?.hasBufferHeadroom ?? false
-                let audioBuffered = !audioHasHeadroom
-
-                // Only sleep when *both* video and audio are saturated and there is
-                // nowhere to put deferred video packets. Sleeping while audio has
-                // headroom starved the DAC and forced the wall-clock fallback.
-                if videoBuffered && audioBuffered && packetBuffer.count >= packetBuffer.maxCapacity {
-                    controller.waitForHeadroom(timeoutMs: 50)
+                // Preserve compressed decode order if audio is interleaved
+                // behind video. Dropping an older packet can lose a reference
+                // frame, corrupting playback until the next keyframe.
+                if videoBuffered && packetBuffer.isAtFeederLimit {
+                    controller.waitForHeadroom(timeoutMs: 250)
                     continue
                 }
 
                 guard isCurrentGen() else { break }
 
                 var shouldSleepAfterEOF = false
-                var hadTransientError = false
+                var readError: String?
                 autoreleasepool {
                     // 1. Prioritize deferred video packets if video queue has headroom:
                     // If video has drained below maxCount, decode the next packet from packetBuffer
@@ -1655,28 +1844,30 @@ public final class PlaybackPipeline: ObservableObject {
                                     let cue = SubtitleCue(startTime: packet.pts, endTime: packet.pts + dur, text: clean)
                                     if let onSubCue = onSubCue {
                                         Task { @MainActor in
-                                            onSubCue(cue)
+                                            guard token.isCurrent(generation), !controller.isCancelled else { return }
+                                            onSubCue(subNum, cue)
                                         }
                                     }
                                 }
                             }
                         }
                     } catch {
-                        hadTransientError = true
+                        readError = error.localizedDescription
                     }
                 }
 
-                if hadTransientError {
+                if let readError {
                     consecutiveTransientErrors += 1
                     if consecutiveTransientErrors <= maxTransientRetries {
                         controller.waitForHeadroom(timeoutMs: transientRetryDelayMs)
                         continue
                     }
-                    // Persistent failure: stop retrying the failing read. Fall through
-                    // to the EOF drain path so in-flight frames are flushed and
-                    // playback ends cleanly instead of spinning on the same error.
-                    demuxerEOF.withLock { $0 = true }
-                    shouldSleepAfterEOF = true
+                    Task { @MainActor [weak self] in
+                        guard let self, token.isCurrent(generation), !controller.isCancelled else { return }
+                        self.stopDeferringHeavyTeardown()
+                        self.transition(to: .error("Frames couldn’t continue reading this file. \(readError)"))
+                    }
+                    break
                 } else {
                     consecutiveTransientErrors = 0
                 }
@@ -1685,16 +1876,19 @@ public final class PlaybackPipeline: ObservableObject {
                     // VideoToolbox decoding is asynchronous. Drain in-flight frames
                     // once before deciding the frame queue is empty, otherwise the
                     // final frames of the file are dropped.
-                    if !eofDrainCompleted {
+                    if packetBuffer.isEmpty && !eofDrainCompleted {
                         decoder?.waitForFrames()
                         eofDrainCompleted = true
                     }
-                    if packetBuffer.isEmpty && q.count == 0 {
-                        Task { @MainActor [weak self] in
-                            guard token.isCurrent(generation), !controller.isCancelled else { return }
-                            self?.markPlaybackEnded()
+                    if eofDrainCompleted && q.count == 0 {
+                        let fallbackTime = routing.estimatedMediaTime(at: CACurrentMediaTime())
+                        if activeAudio?.hasPendingPlayback(at: fallbackTime) != true {
+                            Task { @MainActor [weak self] in
+                                guard token.isCurrent(generation), !controller.isCancelled else { return }
+                                self?.markPlaybackEnded()
+                            }
+                            break
                         }
-                        break
                     }
                     controller.waitForHeadroom(timeoutMs: 30)
                 }

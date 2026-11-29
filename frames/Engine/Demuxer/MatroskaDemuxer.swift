@@ -1112,28 +1112,59 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             var offsetInPayload = cursor
             let trackNumber = trackVint.value
             let trackInfo = tracks[trackNumber]
-            let durationPerFrame: Double = (trackInfo?.isAudio == true && (trackInfo?.sampleRate ?? 0) > 0) ? (1536.0 / trackInfo!.sampleRate) : 0.0
+            let defaultDuration = trackInfo?.defaultDurationNs.map { Double($0) / 1_000_000_000 }
+            let legacyAudioDuration = trackInfo.flatMap { track in
+                track.isAudio && track.sampleRate > 0 ? 1536.0 / track.sampleRate : nil
+            }
+            var pts = basePts
 
-            for (idx, size) in frameSizes.enumerated() {
+            for size in frameSizes {
                 guard offsetInPayload + size <= raw.count, size > 0 else { break }
                 let frameData = Data(bytes: base + offsetInPayload, count: size)
-                let pts = basePts + (Double(idx) * durationPerFrame)
+                let duration = trackInfo?.isOpus == true
+                    ? Self.opusPacketDuration(frameData) : (defaultDuration ?? legacyAudioDuration)
+                if trackInfo?.isOpus == true, duration == nil { return [] }
                 packets.append(
                     DemuxedPacket(
                         trackNumber: trackNumber,
                         pts: pts,
                         dts: pts,
+                        duration: duration,
                         isKeyframe: isKeyframe,
                         isDiscardable: isDiscardable,
                         data: frameData,
                         fileOffset: fileOffset
                     )
                 )
+                pts += duration ?? 0
                 offsetInPayload += size
             }
 
             return packets
         }
+    }
+
+    // RFC 6716 packet TOC. Durations are derived independently of output sample rate.
+    nonisolated static func opusPacketDuration(_ packet: Data) -> Double? {
+        guard let toc = packet.first else { return nil }
+        let configuration = Int(toc >> 3)
+        let frameDuration: Double
+        switch configuration {
+        case 0..<12: frameDuration = [10.0, 20, 40, 60][configuration % 4]
+        case 12..<16: frameDuration = [10.0, 20][configuration % 2]
+        default: frameDuration = [2.5, 5.0, 10, 20][configuration % 4]
+        }
+        let frameCount: Int
+        switch toc & 3 {
+        case 0: frameCount = 1
+        case 1, 2: frameCount = 2
+        default:
+            guard packet.count >= 2 else { return nil }
+            frameCount = Int(packet[packet.index(after: packet.startIndex)] & 0x3f)
+        }
+        let milliseconds = frameDuration * Double(frameCount)
+        guard milliseconds > 0, milliseconds <= 120 else { return nil }
+        return milliseconds / 1000
     }
 
     // MARK: - Fast Seeking

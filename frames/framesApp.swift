@@ -1,4 +1,5 @@
 import AppKit
+import MediaPlayer
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,12 +16,158 @@ public enum TestEnvironment {
 
 extension Notification.Name {
     public static let openVideoNotification = Notification.Name("FramesOpenVideoNotification")
+    static let openFilesPending = Notification.Name("FramesOpenFilesPending")
     public static let returnToDashboardNotification = Notification.Name("FramesReturnToDashboardNotification")
     public static let toggleCommandPaletteNotification = Notification.Name("FramesToggleCommandPaletteNotification")
     public static let requestOpenFilePickerNotification = Notification.Name("FramesRequestOpenFilePickerNotification")
     public static let triggerSnapshotNotification = Notification.Name("FramesTriggerSnapshotNotification")
     public static let playbackEndedNotification = Notification.Name("FramesPlaybackEndedNotification")
     public static let snapshotFailedNotification = Notification.Name("FramesSnapshotFailedNotification")
+    static let playNextFileNotification = Notification.Name("FramesPlayNextFileNotification")
+}
+
+/// Owns file-open intents across the application delegate and the shared player windows.
+@MainActor
+@Observable
+final class FileOpenQueue {
+    static let shared = FileOpenQueue()
+
+    private var pending: [URL] = []
+    private var upcoming: [URL] = []
+    private(set) var intent = UUID()
+
+    var hasUpcoming: Bool { !upcoming.isEmpty }
+
+    func beginOpen() -> UUID {
+        intent = UUID()
+        pending.removeAll()
+        return intent
+    }
+
+    func submit(_ urls: [URL], intent: UUID) {
+        guard intent == self.intent, !urls.isEmpty else { return }
+        pending = urls
+        NotificationCenter.default.post(name: .openFilesPending, object: nil)
+    }
+
+    func submit(_ urls: [URL]) {
+        submit(urls, intent: beginOpen())
+    }
+
+    func takePending() -> [URL] {
+        defer { pending.removeAll() }
+        return pending
+    }
+
+    func setUpcoming(_ urls: [URL]) {
+        upcoming = urls
+    }
+
+    func next() -> URL? {
+        guard !upcoming.isEmpty else { return nil }
+        return upcoming.removeFirst()
+    }
+
+    func clear() {
+        _ = beginOpen()
+        upcoming.removeAll()
+    }
+}
+
+@MainActor
+final class FramesNowPlaying {
+    struct State: Equatable {
+        let url: URL
+        let title: String
+        let duration: Double
+        let rate: Float
+        let isPlaying: Bool
+        let isBuffering: Bool
+        let isAudioOnly: Bool
+        let hasUpcoming: Bool
+        // Observe only seeks and paused position changes. The system advances
+        // elapsed time using the published playback rate.
+        let positionRevision: UInt64
+
+        init?(engine: VideoPlayerEngine, queue: FileOpenQueue) {
+            guard let url = engine.currentURL, engine.playbackError == nil, !engine.hasEnded else { return nil }
+            self.url = url
+            title = engine.metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : engine.metadata.title
+            duration = engine.duration.isFinite ? engine.duration : 0
+            rate = min(max(engine.playbackRate, 0.25), 4)
+            isPlaying = engine.isPlaying
+            isBuffering = engine.isBuffering
+            isAudioOnly = engine.isAudioOnly
+            hasUpcoming = queue.hasUpcoming
+            positionRevision = engine.playbackPositionRevision
+        }
+    }
+
+    private let center = MPNowPlayingInfoCenter.default()
+    private let remote = MPRemoteCommandCenter.shared()
+    private var registrations: [(MPRemoteCommand, Any)] = []
+    private var publishedState: State?
+
+    func update(_ state: State?, engine: VideoPlayerEngine) {
+        guard publishedState != state else { return }
+        publishedState = state
+        guard let state else {
+            for (command, token) in registrations {
+                command.removeTarget(token)
+                command.isEnabled = false
+            }
+            registrations.removeAll()
+            center.nowPlayingInfo = nil
+            center.playbackState = .stopped
+            return
+        }
+
+        if registrations.isEmpty {
+            register(remote.playCommand, engine: engine) { engine, _ in engine.play() }
+            register(remote.pauseCommand, engine: engine) { engine, _ in engine.pause() }
+            register(remote.togglePlayPauseCommand, engine: engine) { engine, _ in engine.togglePlayPause() }
+            register(remote.changePlaybackPositionCommand, engine: engine) { engine, event in
+                guard let position = event as? MPChangePlaybackPositionCommandEvent, engine.duration > 0 else { return }
+                engine.seek(to: position.positionTime, exact: true)
+            }
+            register(remote.nextTrackCommand, engine: engine) { engine, _ in
+                guard FileOpenQueue.shared.hasUpcoming else { return }
+                NotificationCenter.default.post(name: .playNextFileNotification, object: engine)
+            }
+        }
+        remote.playCommand.isEnabled = true
+        remote.pauseCommand.isEnabled = true
+        remote.togglePlayPauseCommand.isEnabled = true
+        remote.changePlaybackPositionCommand.isEnabled = state.duration > 0
+        remote.nextTrackCommand.isEnabled = state.hasUpcoming
+
+        let running = state.isPlaying && !state.isBuffering
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: state.title,
+            MPNowPlayingInfoPropertyMediaType: (state.isAudioOnly ? MPNowPlayingInfoMediaType.audio : .video).rawValue,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: state.rate,
+            MPNowPlayingInfoPropertyPlaybackRate: running ? state.rate : 0
+        ]
+        if state.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = state.duration }
+        if engine.currentTime.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = engine.currentTime }
+        center.nowPlayingInfo = info
+        center.playbackState = state.isPlaying ? .playing : .paused
+    }
+
+    private func register(
+        _ command: MPRemoteCommand,
+        engine: VideoPlayerEngine,
+        action: @escaping @MainActor (VideoPlayerEngine, MPRemoteCommandEvent) -> Void
+    ) {
+        let token = command.addTarget { [weak engine] event in
+            Task { @MainActor in
+                guard let engine, engine.currentURL != nil, engine.playbackError == nil, !engine.hasEnded else { return }
+                action(engine, event)
+            }
+            return .success
+        }
+        registrations.append((command, token))
+    }
 }
 
 @main
@@ -28,6 +175,12 @@ struct framesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @State private var engine = VideoPlayerEngine()
     @State private var showsLaunchSplash = !TestEnvironment.isRunningTests
+    @State private var nowPlaying = FramesNowPlaying()
+
+    private var nowPlayingState: FramesNowPlaying.State? {
+        guard !TestEnvironment.isRunningTests else { return nil }
+        return FramesNowPlaying.State(engine: engine, queue: .shared)
+    }
 
     init() {
         UserDefaults.standard.register(defaults: [
@@ -51,9 +204,9 @@ struct framesApp: App {
                 .onChange(of: engine.currentURL) { _, url in
                     if url != nil { showsLaunchSplash = false }
                 }
-                .onOpenURL { url in
-                    showsLaunchSplash = false
-                    NotificationCenter.default.post(name: .openVideoNotification, object: url)
+                .onChange(of: nowPlayingState, initial: true) { _, state in
+                    guard !TestEnvironment.isRunningTests else { return }
+                    nowPlaying.update(state, engine: engine)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -105,12 +258,12 @@ struct framesApp: App {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.allowedContentTypes = MediaSupport.contentTypes
         panel.message = "Choose a video or audio file to open in Frames"
 
-        if panel.runModal() == .OK, let url = panel.url {
-            NotificationCenter.default.post(name: .openVideoNotification, object: url)
+        if panel.runModal() == .OK {
+            FileOpenQueue.shared.submit(panel.urls)
         }
     }
 }
@@ -186,17 +339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
-        let url = URL(fileURLWithPath: filename)
-        NotificationCenter.default.post(name: .openVideoNotification, object: url)
-        return true
-    }
-
-    func application(_ sender: NSApplication, openFiles filenames: [String]) {
-        guard let first = filenames.first else { return }
-        let url = URL(fileURLWithPath: first)
-        NotificationCenter.default.post(name: .openVideoNotification, object: url)
-        sender.reply(toOpenOrPrint: .success)
+    func application(_ application: NSApplication, open urls: [URL]) {
+        FileOpenQueue.shared.submit(urls)
     }
 
     private static let tabActionSelectors: Set<String> = [

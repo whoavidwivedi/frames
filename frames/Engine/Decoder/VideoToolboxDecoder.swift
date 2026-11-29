@@ -202,12 +202,16 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             
-        let destinationPixelBufferAttributes: [CFString: Any] = [
+        var destinationPixelBufferAttributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
             kCVPixelBufferOpenGLCompatibilityKey: false
         ]
+        if ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_CA_COMPATIBLE_SURFACES"] == "1" {
+            destinationPixelBufferAttributes[kCVPixelBufferIOSurfaceCoreAnimationCompatibilityKey] = true
+            playbackSignposter.emitEvent("Core Animation-Compatible Surface Requested")
+        }
         
         let codec = CMFormatDescriptionGetMediaSubType(formatDesc)
         if codec == kCMVideoCodecType_VP9 || codec == kCMVideoCodecType_AV1 {
@@ -250,20 +254,16 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
             allocator: kCFAllocatorDefault,
             valueOut: &hardwareFlag
         )
-        let isHW = hardwareFlag?.takeRetainedValue()
-        if propStatus == noErr, let isHW {
-            if CFGetTypeID(isHW) == CFBooleanGetTypeID() {
-                self.isHardwareAccelerated = isHW as? Bool ?? false
-            } else if let b = isHW as? Bool {
-                self.isHardwareAccelerated = b
-            } else {
-                self.isHardwareAccelerated = false
-            }
+        let reportedFlag = hardwareFlag?.takeRetainedValue()
+        if propStatus == noErr, let reportedFlag,
+           CFGetTypeID(reportedFlag) == CFBooleanGetTypeID(), let usesHardware = reportedFlag as? Bool {
+            isHardwareAccelerated = usesHardware
+            decoderImplementationName = usesHardware ? "VideoToolbox (Hardware)" : "VideoToolbox (Software)"
         } else {
-            self.isHardwareAccelerated = false
+            isHardwareAccelerated = false
+            decoderImplementationName = "VideoToolbox (Acceleration Unverified)"
         }
-        self.decoderImplementationName = self.isHardwareAccelerated ? "Apple Silicon ASIC (VideoToolbox)" : "VideoToolbox (Software)"
-        
+
         return true
     }
     

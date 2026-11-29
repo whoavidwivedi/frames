@@ -421,13 +421,8 @@ public struct SubtitleSelectorPanel: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [
-            UTType(filenameExtension: "srt") ?? .item,
-            UTType(filenameExtension: "vtt") ?? .item,
-            UTType(filenameExtension: "ass") ?? .item,
-            UTType(filenameExtension: "sub") ?? .item
-        ]
-        panel.message = "Choose an SRT, WebVTT, ASS, or Sub file"
+        panel.allowedContentTypes = SubtitleParser.sidecarExtensions.map { UTType(filenameExtension: $0) ?? .item }
+        panel.message = "Choose a subtitle file"
 
         if panel.runModal() == .OK, let url = panel.url {
             engine.loadExternalSubtitleFile(from: url)
@@ -488,6 +483,13 @@ public struct AudioSelectorPanel: View {
             Rectangle()
                 .fill(ShadcnTheme.borderSubtle)
                 .frame(height: 1)
+
+            if let error = engine.audioTrackSelectionError {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // Audio Streams List
             if engine.availableAudioTracks.isEmpty {

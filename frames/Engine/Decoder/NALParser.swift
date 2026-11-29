@@ -190,34 +190,34 @@ nonisolated public enum NALParser {
             }
 
             guard !startIndices.isEmpty else { return data }
-        
-        var output = Data()
-            output.reserveCapacity(count + (startIndices.count * 4))
 
-            for idx in 0..<startIndices.count {
+            var output = Data()
+            // Each start code already occupies at least three bytes. Replacing
+            // it with a four-byte length adds at most one byte per unit.
+            output.reserveCapacity(count + startIndices.count)
+
+            for idx in startIndices.indices {
                 let start = startIndices[idx]
                 let end: Int
                 if idx + 1 < startIndices.count {
-                    var prev = startIndices[idx + 1] - 3
-                    while prev > start && base[prev - 1] == 0 {
-                        prev -= 1
+                    var nextCodeStart = startIndices[idx + 1] - 3
+                    while nextCodeStart > start && base[nextCodeStart - 1] == 0 {
+                        nextCodeStart -= 1
                     }
-                    end = prev
+                    end = nextCodeStart
                 } else {
                     end = count
                 }
 
-                if end > start {
-                    let len = end - start
-                    var lengthBE = UInt32(len).bigEndian
-                    withUnsafeBytes(of: &lengthBE) { output.append(contentsOf: $0) }
-                    output.append(base + start, count: len)
-                }
+                guard end > start, let length = UInt32(exactly: end - start) else { continue }
+                var lengthBE = length.bigEndian
+                withUnsafeBytes(of: &lengthBE) { output.append(contentsOf: $0) }
+                output.append(base + start, count: Int(length))
+            }
+            return output
         }
-        return output
     }
-    }
-    
+
     /// Extracts individual NAL units separated by 3 or 4-byte start codes (0x000001 or 0x00000001).
     public static func extractAnnexBNALUnits(from data: Data) -> [Data] {
         var nals: [Data] = []

@@ -1,9 +1,17 @@
 import Foundation
 
 nonisolated public enum SubtitleParser {
+    public static let sidecarExtensions = ["srt", "vtt", "ass", "ssa", "sub"]
+
     public static func parse(content: String) -> [SubtitleCue] {
         var cues: [SubtitleCue] = []
-        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let contentWithoutBOM = content.first == "\u{FEFF}" ? String(content.dropFirst()) : content
+        let normalized = contentWithoutBOM.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if normalized.split(separator: "\n").prefix(while: { !$0.contains("-->") }).contains(where: {
+            $0.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("[Events]") == .orderedSame
+        }) {
+            return parseASS(normalized)
+        }
         let blocks = normalized.components(separatedBy: "\n\n")
 
         for block in blocks {
@@ -35,7 +43,7 @@ nonisolated public enum SubtitleParser {
             guard !textLines.isEmpty else { continue }
 
             let rawText = textLines.joined(separator: "\n")
-            let cleanText = cleanSubtitleText(rawText)
+            let cleanText = cleanPlainText(rawText)
 
             if !cleanText.isEmpty {
                 cues.append(SubtitleCue(startTime: startTime, endTime: endTime, text: cleanText))
@@ -43,6 +51,67 @@ nonisolated public enum SubtitleParser {
         }
 
         return cues.sorted { $0.startTime < $1.startTime }
+    }
+
+    // SSA v4 and ASS v4+ put Start and End in the same columns, with Text last.
+    private static func parseASS(_ content: String) -> [SubtitleCue] {
+        var inEvents = false
+        var fieldCount = 10
+        var timeColumns: (start: Int, end: Int)? = (1, 2)
+        var cues: [SubtitleCue] = []
+
+        for rawLine in content.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                inEvents = line.caseInsensitiveCompare("[Events]") == .orderedSame
+                continue
+            }
+            guard inEvents, let separator = line.firstIndex(of: ":") else { continue }
+            let key = line[..<separator].lowercased()
+            let value = line[line.index(after: separator)...]
+            if key == "format" {
+                let fields = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                fieldCount = fields.count
+                if fields.last == "text", let start = fields.firstIndex(of: "start"), let end = fields.firstIndex(of: "end") {
+                    timeColumns = (start, end)
+                } else {
+                    timeColumns = nil
+                }
+                continue
+            }
+            guard key == "dialogue", let timeColumns else { continue }
+            let fields = value.split(separator: ",", maxSplits: fieldCount - 1, omittingEmptySubsequences: false)
+            guard fields.count == fieldCount,
+                  let start = parseTimestamp(fields[timeColumns.start].trimmingCharacters(in: .whitespaces)),
+                  let end = parseTimestamp(fields[timeColumns.end].trimmingCharacters(in: .whitespaces)),
+                  start >= 0, end > start,
+                  let rawText = fields.last else { continue }
+
+            let text = cleanASSText(rawText)
+            if !text.isEmpty {
+                cues.append(SubtitleCue(startTime: start, endTime: end, text: text))
+            }
+        }
+        return cues.sorted { $0.startTime < $1.startTime }
+    }
+
+    private static func cleanASSText(_ rawText: Substring) -> String {
+        var result = ""
+        var remaining = rawText
+        var drawing = false
+        while let open = remaining.firstIndex(of: "{"),
+              let close = remaining[open...].firstIndex(of: "}") {
+            if !drawing { result += remaining[..<open] }
+            let tags = remaining[remaining.index(after: open)..<close]
+            for tag in tags.split(separator: "\\") where tag.hasPrefix("p") {
+                let value = tag.dropFirst().prefix(while: \.isNumber)
+                if let scale = Int(value) { drawing = scale > 0 }
+            }
+            remaining = remaining[remaining.index(after: close)...]
+        }
+        if !drawing { result += remaining }
+        return cleanPlainText(result.replacingOccurrences(of: "\\n", with: " ")
+            .replacingOccurrences(of: "\\h", with: "\u{00A0}"))
     }
 
     public static func parseTimestamp(_ str: String) -> Double? {
@@ -53,11 +122,13 @@ nonisolated public enum SubtitleParser {
             guard let h = Double(parts[0]),
                   let m = Double(parts[1]),
                   let s = Double(parts[2]) else { return nil }
-            return h * 3600.0 + m * 60.0 + s
+            let total = h * 3600.0 + m * 60.0 + s
+            return total.isFinite ? total : nil
         } else if parts.count == 2 {
             guard let m = Double(parts[0]),
                   let s = Double(parts[1]) else { return nil }
-            return m * 60.0 + s
+            let total = m * 60.0 + s
+            return total.isFinite ? total : nil
         }
         return nil
     }
@@ -75,8 +146,11 @@ nonisolated public enum SubtitleParser {
                 }
             }
         }
-        // Remove ASS override tags {\...}
-        str = str.replacingOccurrences(of: "\\{[^\\}]*\\}", with: "", options: .regularExpression)
+        return cleanASSText(str[...])
+    }
+
+    private static func cleanPlainText(_ text: String) -> String {
+        var str = text
         // Remove HTML tags <i>, <b>, <font>, etc.
         str = str.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         // Replace literal \N or \n with newlines
@@ -84,7 +158,4 @@ nonisolated public enum SubtitleParser {
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func cleanSubtitleText(_ text: String) -> String {
-        return cleanSubtitleCueText(text)
-    }
 }

@@ -87,6 +87,16 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
         return itemCount == 0
     }
 
+    /// The feeder stops reading before another packet would evict a queued packet.
+    /// A single packet can exceed the byte threshold and is still retained.
+    var isAtFeederLimit: Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return itemCount >= _maxCapacity || queuedBytes >= 32 * 1024 * 1024
+    }
+
+    private var queuedBytes = 0
+
     public var hasHeadroom: Bool {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
@@ -116,6 +126,7 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
         head = (head + 1) % _maxCapacity
         itemCount -= 1
         let packet = ring[index]
+        queuedBytes -= packet?.data.count ?? 0
         ring[index] = nil
         return packet
     }
@@ -135,6 +146,7 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
         }
         head = 0
         itemCount = 0
+        queuedBytes = 0
         gopIndex.removeAll(keepingCapacity: true)
     }
 
@@ -142,12 +154,14 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
     private func append(_ packet: DemuxedPacket) {
         if itemCount == _maxCapacity {
             // Drop the oldest packet instead of shifting the whole array.
+            queuedBytes -= ring[head]?.data.count ?? 0
             ring[head] = nil
             head = (head + 1) % _maxCapacity
             itemCount -= 1
         }
         let index = (head + itemCount) % _maxCapacity
         ring[index] = packet
+        queuedBytes += packet.data.count
         itemCount += 1
     }
 
@@ -170,6 +184,7 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
         }
         head = 0
         itemCount = items.count
+        queuedBytes = items.reduce(0) { $0 + $1.data.count }
     }
 
     // MARK: - GOP Indexing
