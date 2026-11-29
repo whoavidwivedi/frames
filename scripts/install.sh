@@ -4,10 +4,11 @@ set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: install.sh [--stable | --beta] [--dry-run] [--allow-adhoc] [--applications-dir=PATH]
+Usage: install.sh [--stable | --beta] [--dry-run] [--allow-adhoc] [--quit-running] [--applications-dir=PATH]
   --applications-dir=PATH  Install in this Applications directory.
   --dry-run       Download and verify the release without installing or launching.
   --allow-adhoc   Consent to a release without Apple Developer ID or notarization.
+  --quit-running  Quit Frames without asking before replacing the app.
   --beta          Prefer the most recent published prerelease.
 HELP
 }
@@ -17,6 +18,7 @@ channel="${CHANNEL:-stable}"
 applications_dir=""
 dry_run=false
 allow_adhoc=false
+quit_running=false
 for arg in "$@"; do
     case "$arg" in
         --stable) channel=stable ;;
@@ -25,6 +27,7 @@ for arg in "$@"; do
         --dry-run) dry_run=true ;;
         --applications-dir=/*) applications_dir="${arg#*=}" ;;
         --allow-adhoc) allow_adhoc=true ;;
+        --quit-running) quit_running=true ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $arg" ;;
     esac
@@ -40,6 +43,8 @@ stage=""
 installed=""
 backup=""
 lock=""
+quit_was_running=false
+install_complete=false
 cleanup() {
     local status=$?
     if [[ -n "$backup" && -d "$backup" && ! -e "$installed" ]]; then
@@ -47,6 +52,9 @@ cleanup() {
             echo "Previous installation retained at $backup" >&2
             stage=""
         fi
+    fi
+    if "$quit_was_running" && ! "$install_complete" && [[ -n "$installed" && -d "$installed" ]]; then
+        open "$installed" > /dev/null 2>&1 || true
     fi
     [[ -z "$stage" ]] || rm -rf "$stage"
     [[ -z "$lock" ]] || rmdir "$lock" || true
@@ -56,6 +64,36 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Replacing a running bundle leaves the old process alive. Ask Frames to quit
+# through its normal termination path, then fall back to signals if needed.
+quit_frames_if_running() {
+    pgrep -ix frames > /dev/null || return 0
+    echo "Frames is running. The installer must quit it before replacing the app."
+    if ! "$quit_running"; then
+        local answer=""
+        if ! { read -r -p "Quit Frames and continue? [y/N] " answer < /dev/tty; } 2>/dev/null; then
+            fail "Quit Frames and run the installer again, or pass --quit-running."
+        fi
+        [[ "$answer" == y || "$answer" == Y ]] || fail "Installation cancelled. Quit Frames and run the installer again."
+    fi
+    quit_was_running=true
+    osascript -e 'tell application id "whoavidwivedi.frames" to quit' > /dev/null 2>&1 || true
+    local attempt
+    for attempt in {1..15}; do
+        pgrep -ix frames > /dev/null || return 0
+        sleep 0.2
+    done
+    pkill -TERM -x frames 2>/dev/null || true
+    for attempt in {1..10}; do
+        pgrep -ix frames > /dev/null || return 0
+        sleep 0.2
+    done
+    pkill -KILL -x frames 2>/dev/null || true
+    sleep 0.2
+    pgrep -ix frames > /dev/null && fail "Frames did not quit. Quit it from the menu bar and run the installer again."
+    return 0
+}
 repo=whoavidwivedi/frames
 api="https://api.github.com/repos/$repo/releases"
 curl_flags=(-fLsS --retry 2 --proto '=https' --proto-redir '=https')
@@ -123,14 +161,6 @@ installed="$parent/Frames.app"
 [[ -w "$parent" ]] || fail "Move Frames to a writable Applications folder and retry."
 mkdir "$parent/.frames-install.lock" 2>/dev/null || fail "Another installation is active or the Applications folder is read-only."
 lock="$parent/.frames-install.lock"
-if [[ -e "$installed" || -L "$installed" ]]; then
-    [[ -d "$installed" && ! -L "$installed" && "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist")" == whoavidwivedi.frames ]] \
-        || fail "The existing destination is not a Frames installation."
-    if "$adhoc" && codesign -dvvv "$installed" 2>&1 | grep '^Authority=' > /dev/null; then
-        fail "A Developer ID installation requires a signed update."
-    fi
-    if pgrep -ix frames > /dev/null; then fail "Quit Frames and run the installer again."; fi
-fi
 if "$adhoc" && ! "$allow_adhoc"; then
     echo "This release is ad-hoc signed. Apple has not verified its publisher or notarized the app."
     if ! { read -r -p "Install this Frames GitHub release? [y/N] " answer < /dev/tty; } 2>/dev/null; then
@@ -138,6 +168,14 @@ if "$adhoc" && ! "$allow_adhoc"; then
     fi
     [[ "$answer" == y || "$answer" == Y ]] || fail "Installation cancelled."
 fi
+if [[ -e "$installed" || -L "$installed" ]]; then
+    [[ -d "$installed" && ! -L "$installed" && "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist")" == whoavidwivedi.frames ]] \
+        || fail "The existing destination is not a Frames installation."
+    if "$adhoc" && codesign -dvvv "$installed" 2>&1 | grep '^Authority=' > /dev/null; then
+        fail "A Developer ID installation requires a signed update."
+    fi
+fi
+quit_frames_if_running
 
 # Finish copying on the destination volume before moving the existing app.
 stage="$(mktemp -d "$parent/.frames-install.XXXXXXXX")"
@@ -148,6 +186,7 @@ if [[ -e "$installed" ]]; then
     mv "$installed" "$backup"
 fi
 mv "$stage/Frames.app" "$installed"
+install_complete=true
 echo "Installed $installed."
 if "$adhoc"; then
     echo "If macOS blocks the first launch, use System Settings > Privacy & Security > Open Anyway for Frames."
