@@ -42,13 +42,28 @@ if [[ "${FRAMES_TEST_FAIL_SWAP:-}" == 1 && "$1" == */.frames-install.*/Frames.ap
 exec /bin/mv "$@"
 MV
 printf '#!/bin/bash\nexit 0\n' > "$root/bin/open"
-printf '#!/bin/bash\nexit 1\n' > "$root/bin/pgrep"
+cat > "$root/bin/pgrep" <<'PGREP'
+#!/bin/bash
+[[ -e "$FRAMES_TEST_ROOT/running" ]] && exit 0
+exit 1
+PGREP
+cat > "$root/bin/osascript" <<'OSA'
+#!/bin/bash
+rm -f "$FRAMES_TEST_ROOT/running"
+exit 0
+OSA
 chmod +x "$root"/bin/*
 export PATH="$root/bin:$PATH"
 scripts/migrate.command --dry-run
 args=(--allow-adhoc "--applications-dir=$root/Applications")
 scripts/install.sh "${args[@]}"
 installed="$root/Applications/Frames.app"
+codesign --verify --deep --strict "$installed"
+
+# A running Frames is quit through its normal termination path before the swap.
+touch "$root/running"
+scripts/install.sh "${args[@]}" --quit-running
+[[ ! -e "$root/running" ]]
 codesign --verify --deep --strict "$installed"
 
 # Inode identity proves that rollback actually restored the previous directory.
