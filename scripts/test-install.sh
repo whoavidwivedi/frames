@@ -55,15 +55,26 @@ OSA
 chmod +x "$root"/bin/*
 export PATH="$root/bin:$PATH"
 scripts/migrate.command --dry-run
-args=(--allow-adhoc "--applications-dir=$root/Applications")
+args=(--allow-adhoc --reinstall "--applications-dir=$root/Applications")
 scripts/install.sh "${args[@]}"
 installed="$root/Applications/Frames.app"
 codesign --verify --deep --strict "$installed"
+
+# Re-running without --reinstall reports the current installation instead of
+# downloading and replacing it again.
+scripts/install.sh --allow-adhoc "--applications-dir=$root/Applications" > "$root/current.log"
+grep -q "already installed at" "$root/current.log"
 
 # A running Frames is quit through its normal termination path before the swap.
 touch "$root/running"
 scripts/install.sh "${args[@]}" --quit-running
 [[ ! -e "$root/running" ]]
+codesign --verify --deep --strict "$installed"
+
+# An older installed copy is replaced in place and reported as an update.
+/usr/bin/plutil -replace CFBundleShortVersionString -string 1.9.9 "$installed/Contents/Info.plist"
+scripts/install.sh "${args[@]}" > "$root/update.log"
+grep -q "Updating Frames 1.9.9 to 2.0.0." "$root/update.log"
 codesign --verify --deep --strict "$installed"
 
 # Inode identity proves that rollback actually restored the previous directory.

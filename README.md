@@ -50,7 +50,7 @@ Download the installer from [GitHub Releases](https://github.com/whoavidwivedi/f
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/whoavidwivedi/frames/main/scripts/install.sh)"
 ```
 
-The installer verifies the archive checksum, bundle identity, version and signature. Ad-hoc builds require consent. If macOS blocks first launch, select **System Settings → Privacy & Security → Open Anyway** for Frames. Use **Frames → Check for Updates** for subsequent updates. Users on v1.9.4 or v1.9.5 can use the release’s migration installer.
+The installer verifies the archive checksum, bundle identity, version and signature. Run the same command again to update an existing copy in place; it reports when Frames is already current and only replaces the app after verifying the new build. Ad-hoc builds require consent. If macOS blocks first launch, select **System Settings → Privacy & Security → Open Anyway** for Frames. Use **Frames → Check for Updates** for in-app updates. Users on v1.9.4 or v1.9.5 can use the release’s migration installer.
 
 ## Keyboard Shortcuts
 
