@@ -4,11 +4,12 @@ set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: install.sh [--stable | --beta] [--dry-run] [--allow-adhoc] [--quit-running] [--applications-dir=PATH]
+Usage: install.sh [--stable | --beta] [--dry-run] [--allow-adhoc] [--quit-running] [--reinstall] [--applications-dir=PATH]
   --applications-dir=PATH  Install in this Applications directory.
   --dry-run       Download and verify the release without installing or launching.
   --allow-adhoc   Consent to a release without Apple Developer ID or notarization.
   --quit-running  Quit Frames without asking before replacing the app.
+  --reinstall     Replace an installed copy even when it is already current.
   --beta          Prefer the most recent published prerelease.
 HELP
 }
@@ -19,6 +20,7 @@ applications_dir=""
 dry_run=false
 allow_adhoc=false
 quit_running=false
+reinstall=false
 for arg in "$@"; do
     case "$arg" in
         --stable) channel=stable ;;
@@ -28,6 +30,7 @@ for arg in "$@"; do
         --applications-dir=/*) applications_dir="${arg#*=}" ;;
         --allow-adhoc) allow_adhoc=true ;;
         --quit-running) quit_running=true ;;
+        --reinstall) reinstall=true ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $arg" ;;
     esac
@@ -72,7 +75,11 @@ quit_frames_if_running() {
     echo "Frames is running. The installer must quit it before replacing the app."
     if ! "$quit_running"; then
         local answer=""
-        if ! { read -r -p "Quit Frames and continue? [y/N] " answer < /dev/tty; } 2>/dev/null; then
+        if ! { : < /dev/tty; } 2>/dev/null; then
+            fail "Quit Frames and run the installer again, or pass --quit-running."
+        fi
+        printf '%s' "Quit Frames and continue? [y/N] " > /dev/tty
+        if ! read -r answer < /dev/tty; then
             fail "Quit Frames and run the installer again, or pass --quit-running."
         fi
         [[ "$answer" == y || "$answer" == Y ]] || fail "Installation cancelled. Quit Frames and run the installer again."
@@ -108,6 +115,29 @@ else
 fi
 tag="$(/usr/bin/jq -er '.tag_name' "$scratch/release.json")"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "Invalid release tag."
+version="${tag#v}"
+
+# Prefer an existing installation, or the user Applications folder on Macs
+# where this account cannot write to /Applications. Never request sudo.
+parent=/Applications
+if [[ -n "$applications_dir" ]]; then
+    parent="$applications_dir"
+elif [[ ! -e "$parent/Frames.app" && ( -d "$HOME/Applications/Frames.app" || ! -w "$parent" ) ]]; then
+    parent="$HOME/Applications"
+fi
+installed="$parent/Frames.app"
+installed_version=""
+if [[ -d "$installed" && ! -L "$installed" && -f "$installed/Contents/Info.plist" ]]; then
+    installed_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist" 2>/dev/null || true)"
+fi
+if [[ "$installed_version" == "$version" && "$reinstall" != true && "$dry_run" != true ]]; then
+    if codesign --verify --deep --strict -R='identifier "whoavidwivedi.frames"' "$installed" > /dev/null 2>&1; then
+        echo "Frames $version is already installed at $installed."
+        exit 0
+    fi
+    echo "The installed copy of Frames $version failed verification. Reinstalling."
+fi
+
 archive="Frames-$tag-macOS.zip"
 for name in "$archive" SHA256SUMS.txt; do
     url="https://github.com/$repo/releases/download/$tag/$name"
@@ -147,23 +177,17 @@ fi
 echo "Verified Frames $version ($archive)."
 if "$dry_run"; then exit 0; fi
 
-# Prefer an existing installation, or the user Applications folder on Macs
-# where this account cannot write to /Applications. Never request sudo.
-parent=/Applications
-if [[ -n "$applications_dir" ]]; then
-    parent="$applications_dir"
-    mkdir -p "$parent"
-elif [[ ! -e "$parent/Frames.app" && ( -d "$HOME/Applications/Frames.app" || ! -w "$parent" ) ]]; then
-    parent="$HOME/Applications"
-    mkdir -p "$parent"
-fi
-installed="$parent/Frames.app"
+mkdir -p "$parent" 2>/dev/null || true
 [[ -w "$parent" ]] || fail "Move Frames to a writable Applications folder and retry."
 mkdir "$parent/.frames-install.lock" 2>/dev/null || fail "Another installation is active or the Applications folder is read-only."
 lock="$parent/.frames-install.lock"
 if "$adhoc" && ! "$allow_adhoc"; then
     echo "This release is ad-hoc signed. Apple has not verified its publisher or notarized the app."
-    if ! { read -r -p "Install this Frames GitHub release? [y/N] " answer < /dev/tty; } 2>/dev/null; then
+    if ! { : < /dev/tty; } 2>/dev/null; then
+        fail "Use --allow-adhoc to explicitly accept this build in a noninteractive session."
+    fi
+    printf '%s' "Install this Frames GitHub release? [y/N] " > /dev/tty
+    if ! read -r answer < /dev/tty; then
         fail "Use --allow-adhoc to explicitly accept this build in a noninteractive session."
     fi
     [[ "$answer" == y || "$answer" == Y ]] || fail "Installation cancelled."
@@ -176,6 +200,9 @@ if [[ -e "$installed" || -L "$installed" ]]; then
     fi
 fi
 quit_frames_if_running
+if [[ -n "$installed_version" && "$installed_version" != "$version" ]]; then
+    echo "Updating Frames $installed_version to $version."
+fi
 
 # Finish copying on the destination volume before moving the existing app.
 stage="$(mktemp -d "$parent/.frames-install.XXXXXXXX")"
