@@ -135,8 +135,16 @@ public final class KeyboardHandler {
         }
     }
 
+    static var acceptsPlaybackCommands: Bool {
+        NSApp.modalWindow == nil &&
+            !SettingsManager.shared.isSettingsPresented &&
+            !CommandPaletteManager.shared.isPresented
+    }
+
     @discardableResult
     public static func handleKeyEvent(_ event: NSEvent, engine: VideoPlayerEngine) -> NSEvent? {
+        guard NSApp.modalWindow == nil else { return event }
+
         // Don't intercept if user is typing into a text field, EXCEPT for Escape (dismiss focus) or Cmd+K
         if let firstResponder = NSApp.keyWindow?.firstResponder, firstResponder is NSTextView || firstResponder is NSTextField {
                 if CommandPaletteManager.shared.isPresented {
@@ -260,6 +268,7 @@ public final class KeyboardHandler {
 
             // Capture Frame Snapshot: Command + S (⌘S)
             if isCommand && !isControl && !isOption && keyCode == 1 {
+                guard acceptsPlaybackCommands, engine.currentURL != nil else { return event }
                 Task { @MainActor in await engine.captureSnapshot() }
                 return nil
             }
@@ -286,6 +295,18 @@ public final class KeyboardHandler {
                 return event
             }
 
+            if action != .escape {
+                guard acceptsPlaybackCommands else { return event }
+                guard action == .toggleFullscreen || engine.currentURL != nil else { return event }
+            }
+
+            if engine.timelineHasKeyboardFocus {
+                switch action {
+                case .skip, .volumeDelta: return event
+                default: break
+                }
+            }
+
             switch action {
             case .playPause:
                 Task { @MainActor in engine.togglePlayPause() }
@@ -310,6 +331,7 @@ public final class KeyboardHandler {
                 return nil
 
             case .togglePictureInPicture:
+                guard PictureInPictureManager.shared.canToggle(for: engine) else { return event }
                 Task { @MainActor in
                     PictureInPictureManager.shared.toggle(engine: engine)
                 }
@@ -381,20 +403,16 @@ public final class KeyboardHandler {
                 return event
 
             case .escape:
-                Task { @MainActor in
-                    if SettingsManager.shared.isSettingsPresented {
-                        SettingsManager.shared.closeSettings()
-                        return
-                    }
-                    // Escape always leaves the player for the dashboard.
-                    if engine.currentURL != nil {
-                        if WindowManager.shared.isAnyFullscreen {
-                            WindowManager.shared.exitAnyFullscreen()
-                        }
-                        NotificationCenter.default.post(name: .returnToDashboardNotification, object: nil)
-                    } else if WindowManager.shared.isAnyFullscreen {
-                        WindowManager.shared.exitAnyFullscreen()
-                    }
+                if SettingsManager.shared.isSettingsPresented {
+                    SettingsManager.shared.closeSettings()
+                } else if engine.activeInspectorSheet != nil {
+                    engine.activeInspectorSheet = nil
+                } else if WindowManager.shared.isAnyFullscreen {
+                    WindowManager.shared.exitAnyFullscreen()
+                } else if engine.currentURL != nil {
+                    NotificationCenter.default.post(name: .returnToDashboardNotification, object: nil)
+                } else {
+                    return event
                 }
                 return nil
             }

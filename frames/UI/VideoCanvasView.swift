@@ -1,19 +1,23 @@
 import SwiftUI
 import AVFoundation
+import AVKit
 import AppKit
 import IOKit.pwr_mgt
 
 public struct VideoCanvasView: NSViewRepresentable {
     public let player: AVPlayer
+    private let allowsSystemPictureInPicture: Bool
     public var onSingleClick: () -> Void
     public var onDoubleClick: () -> Void
 
     public init(
         player: AVPlayer,
+        allowsSystemPictureInPicture: Bool = false,
         onSingleClick: @escaping () -> Void = {},
         onDoubleClick: @escaping () -> Void = {}
     ) {
         self.player = player
+        self.allowsSystemPictureInPicture = allowsSystemPictureInPicture
         self.onSingleClick = onSingleClick
         self.onDoubleClick = onDoubleClick
     }
@@ -21,6 +25,7 @@ public struct VideoCanvasView: NSViewRepresentable {
     public func makeNSView(context: Context) -> PlayerContainerNSView {
         let view = PlayerContainerNSView()
         view.setPlayer(player)
+        if allowsSystemPictureInPicture { view.enableSystemPictureInPicture() }
         view.onSingleClick = onSingleClick
         view.onDoubleClick = onDoubleClick
         return view
@@ -42,6 +47,7 @@ public final class PlayerContainerNSView: NSView {
     private let displaySleep = PlaybackDisplaySleepAssertion()
     private var playbackObservation: NSKeyValueObservation?
     private var displayReadyObservation: NSKeyValueObservation?
+    private(set) var systemPictureInPictureController: AVPictureInPictureController?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -69,6 +75,12 @@ public final class PlayerContainerNSView: NSView {
             DispatchQueue.main.async { [weak self] in self?.updateDisplaySleep() }
         }
         updateDisplaySleep()
+    }
+
+    func enableSystemPictureInPicture() {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        systemPictureInPictureController = AVPictureInPictureController(playerLayer: playerLayer)
+        PictureInPictureManager.shared.registerVideoCanvas(self)
     }
 
     @objc private func windowOcclusionDidChange(_ notification: Notification) {

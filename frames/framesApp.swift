@@ -212,8 +212,6 @@ struct framesApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 980, height: 620)
         .commands {
-            // Keep the menu bar to the essentials: app menu (About/Settings/Updates/Quit),
-            // File, Edit, View (fullscreen), Window and Help.
             SwiftUI.CommandGroup(after: .appInfo) {
                 Button("Check for Updates...") {
                     UpdateManager.shared.checkForUpdates(manual: true)
@@ -239,6 +237,85 @@ struct framesApp: App {
                     NSApp.keyWindow?.performClose(nil)
                 }
                 .keyboardShortcut("w", modifiers: .command)
+            }
+
+            SwiftUI.CommandMenu("Playback") {
+                Group {
+                    Button(engine.isPlaying ? "Pause" : "Play") {
+                        engine.togglePlayPause()
+                    }
+                    .disabled(engine.currentURL == nil)
+
+                    let skipInterval = SettingsManager.shared.defaultSkipInterval
+                    Button("Skip Back \(skipInterval) Seconds") {
+                        engine.skip(seconds: -Double(skipInterval))
+                    }
+                    .disabled(engine.duration <= 0)
+                    Button("Skip Forward \(skipInterval) Seconds") {
+                        engine.skip(seconds: Double(skipInterval))
+                    }
+                    .disabled(engine.duration <= 0)
+
+                    Divider()
+
+                    Menu("Playback Speed") {
+                        ForEach(SpeedSelectorPanel.presets, id: \.self) { rate in
+                            Button {
+                                engine.playbackRate = rate
+                            } label: {
+                                if engine.playbackRate == rate {
+                                    Label(LiquidGlassHUD.formatRate(rate), systemImage: "checkmark")
+                                } else {
+                                    Text(LiquidGlassHUD.formatRate(rate))
+                                }
+                            }
+                        }
+                    }
+                    .disabled(engine.currentURL == nil)
+
+                    Picker("Audio Track", selection: Binding(
+                        get: { engine.selectedAudioTrack?.id },
+                        set: { id in
+                            if let track = engine.availableAudioTracks.first(where: { $0.id == id }) {
+                                engine.selectAudioTrack(track)
+                            }
+                        }
+                    )) {
+                        ForEach(engine.availableAudioTracks) { track in
+                            Text(track.title).tag(Optional(track.id))
+                        }
+                    }
+                    .disabled(engine.availableAudioTracks.isEmpty)
+
+                    Picker("Subtitles", selection: Binding(
+                        get: { engine.selectedSubtitleTrack.id },
+                        set: { id in
+                            if let track = engine.availableSubtitleTracks.first(where: { $0.id == id }) {
+                                engine.selectSubtitleTrack(track)
+                            }
+                        }
+                    )) {
+                        ForEach(engine.availableSubtitleTracks) { track in
+                            Text(track.title).tag(track.id)
+                        }
+                    }
+                    .disabled(engine.currentURL == nil || engine.availableSubtitleTracks.count <= 1)
+
+                    Menu("Chapters") {
+                        if engine.chapters.isEmpty {
+                            Button("No Chapters Available") {}.disabled(true)
+                        } else {
+                            ChapterCommands(engine: engine)
+                        }
+                    }
+
+                    Button(PictureInPictureManager.shared.isPictureInPicture
+                        ? "Exit Picture in Picture" : "Enter Picture in Picture") {
+                        PictureInPictureManager.shared.toggle(engine: engine)
+                    }
+                    .disabled(!PictureInPictureManager.shared.canToggle(for: engine))
+                }
+                .disabled(!KeyboardHandler.acceptsPlaybackCommands)
             }
 
             SwiftUI.CommandGroup(after: .help) {

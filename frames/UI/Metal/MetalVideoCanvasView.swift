@@ -45,22 +45,26 @@ public enum SampleBufferFactory {
             format = description
         }
 
-        var pts = presentationTimeStamp
-        if !pts.isValid {
-            if let sec = extractDouble(from: pixelBuffer, key: "FramesPTS") {
-                pts = CMTime(seconds: sec, preferredTimescale: 60000)
-            } else {
-                pts = CMTime(value: 0, timescale: 1000)
-            }
+        let pts: CMTime
+        if presentationTimeStamp.isNumeric {
+            pts = presentationTimeStamp
+        } else if let seconds = extractDouble(from: pixelBuffer, key: "FramesPTS"), seconds.isFinite {
+            pts = CMTime(seconds: seconds, preferredTimescale: 60_000)
+        } else if displayImmediately {
+            pts = .zero
+        } else {
+            return nil
         }
+        guard pts.isNumeric else { return nil }
 
-        var frameDuration = duration
-        if !frameDuration.isValid {
-            if let sec = extractDouble(from: pixelBuffer, key: "FramesDuration"), sec > 0 {
-                frameDuration = CMTime(seconds: sec, preferredTimescale: 60000)
-            } else {
-                frameDuration = CMTime(value: 1, timescale: 60)
-            }
+        let frameDuration: CMTime
+        if duration.isNumeric && duration > .zero {
+            frameDuration = duration
+        } else if let seconds = extractDouble(from: pixelBuffer, key: "FramesDuration"),
+                  seconds.isFinite && seconds > 0 {
+            frameDuration = CMTime(seconds: seconds, preferredTimescale: 60_000)
+        } else {
+            frameDuration = displayImmediately ? CMTime(value: 1, timescale: 60) : .invalid
         }
 
         var timingInfo = CMSampleTimingInfo(
@@ -233,6 +237,7 @@ public final class NativeMetalView: NSView {
                 // Avoid redundant rendering if display link is already actively ticking
                 if self.renderer?.currentBuffer == nil {
                     self.lastEnqueuedBuffer = nil
+                    self.redrawAfterEnqueue = false
                     self.displaySleep.setActive(false)
                     self.formatDescription = nil
                     self.flushDirectDisplay(removingDisplayedImage: true)
@@ -325,8 +330,17 @@ public final class NativeMetalView: NSView {
         presentationVisibilityDidChange()
     }
 
+    weak var playbackPipeline: PlaybackPipeline?
+
+    func detachPlaybackPipeline() {
+        playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: false)
+        playbackPipeline = nil
+    }
+
     private func presentationVisibilityDidChange() {
         let visible = isVideoPresentationVisible
+        playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: visible)
+        displayLink?.isPaused = !isPlaying || (!visible && playbackPipeline != nil)
         displaySleep.setActive(isPlaying && visible && currentBuffer != nil)
         if visible && !isPlaying && needsRender {
             renderNow()
@@ -374,7 +388,6 @@ public final class NativeMetalView: NSView {
         self.isPlaying = isPlaying
         videoFrameRate = fps
         if isPlaying { updateFrameRateCadence() }
-        displayLink?.isPaused = !isPlaying
         presentationVisibilityDidChange()
     }
 
@@ -519,12 +532,13 @@ public final class NativeMetalView: NSView {
         lastEnqueuedBuffer = buffer
         renderer?.setBufferForDisplay(buffer)
         guard let receiver = displayReceiver else { return }
-        // Keep one in-flight submission. The playback clock already governs frame
-        // selection, so a busy receiver can skip frames without building a queue.
+        // Hold only the newest frame while the receiver is busy. Submit it when
+        // the receiver is free, even if playback pauses or reaches EOF meanwhile.
         guard displayEnqueueTask == nil, displayFlushTask == nil else {
-            if !isPlaying { redrawAfterEnqueue = true }
+            redrawAfterEnqueue = true
             return
         }
+        redrawAfterEnqueue = false
         guard let sample = SampleBufferFactory.makeSampleBuffer(from: buffer, reusing: formatDescription) else { return }
         formatDescription = CMSampleBufferGetFormatDescription(sample)
         let ready = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sample)
@@ -540,7 +554,7 @@ public final class NativeMetalView: NSView {
             }
             if self.redrawAfterEnqueue, self.displayFlushTask == nil {
                 self.redrawAfterEnqueue = false
-                if !self.isPlaying { self.renderNow() }
+                if self.sampleBufferDisplayLayer?.isHidden == false { self.renderNow() }
             }
         }
     }
@@ -562,7 +576,7 @@ public final class NativeMetalView: NSView {
             self.displayFlushTask = nil
             if self.redrawAfterEnqueue {
                 self.redrawAfterEnqueue = false
-                if !self.isPlaying { self.renderNow() }
+                if self.sampleBufferDisplayLayer?.isHidden == false { self.renderNow() }
             }
         }
     }
@@ -577,6 +591,7 @@ public struct MetalVideoCanvasView: NSViewRepresentable {
     public var isPlaying: Bool = true
     public var videoFrameRate: Float = 60.0
     public var isDecoupledFullscreen: Bool = false
+    var playbackPipeline: PlaybackPipeline?
     public var onFrameRequested: (@MainActor () -> CVPixelBuffer?)?
     
     public init(
@@ -584,23 +599,30 @@ public struct MetalVideoCanvasView: NSViewRepresentable {
         isPlaying: Bool = true,
         videoFrameRate: Float = 60.0,
         isDecoupledFullscreen: Bool = false,
+        playbackPipeline: PlaybackPipeline? = nil,
         onFrameRequested: (@MainActor () -> CVPixelBuffer?)? = nil
     ) {
         self.renderer = renderer
         self.isPlaying = isPlaying
         self.videoFrameRate = videoFrameRate
         self.isDecoupledFullscreen = isDecoupledFullscreen
+        self.playbackPipeline = playbackPipeline
         self.onFrameRequested = onFrameRequested
     }
     
     public func makeNSView(context: Context) -> NativeMetalView {
         let view = NativeMetalView(renderer: renderer)
+        view.playbackPipeline = playbackPipeline
         view.onFrameRequested = onFrameRequested
         view.setPlaybackState(isPlaying: isPlaying, frameRate: videoFrameRate)
         view.decoupleOverlaysForFullscreen(isDecoupledFullscreen)
         return view
     }
     
+    public static func dismantleNSView(_ nsView: NativeMetalView, coordinator: ()) {
+        nsView.detachPlaybackPipeline()
+    }
+
     public func updateNSView(_ nsView: NativeMetalView, context: Context) {
         nsView.onFrameRequested = onFrameRequested
         nsView.setPlaybackState(isPlaying: isPlaying, frameRate: videoFrameRate)

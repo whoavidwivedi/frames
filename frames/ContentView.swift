@@ -8,6 +8,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var pointerOverTransport = false
+    @State private var transportNeedsVisibility = false
     @State private var library = LibraryManager.shared
     @State private var themeManager = ThemeManager.shared
     @State private var windowManager = WindowManager.shared
@@ -36,7 +37,7 @@ struct ContentView: View {
     @ViewBuilder
     private var videoSurface: some View {
         // Direct Hardware Video Surface (Zero-Copy Metal 3 HDR or AVPlayerLayer)
-        if PictureInPictureManager.shared.isPictureInPicture {
+        if PictureInPictureManager.shared.usesFloatingPanel {
             VStack(spacing: 16) {
                 Image(systemName: "pip.enter")
                     .font(.system(size: 42, weight: .light))
@@ -89,7 +90,8 @@ struct ContentView: View {
                 renderer: engine.nativePipeline.renderer,
                 isPlaying: engine.isPlaying,
                 videoFrameRate: engine.metadata.frameRate > 0 ? engine.metadata.frameRate : 60.0,
-                isDecoupledFullscreen: WindowManager.shared.isAnyFullscreen
+                isDecoupledFullscreen: WindowManager.shared.isAnyFullscreen,
+                playbackPipeline: engine.nativePipeline
             ) {
                 engine.nativePipeline.nextFrameForDisplay()
             }
@@ -107,6 +109,7 @@ struct ContentView: View {
         } else {
             VideoCanvasView(
                 player: engine.player,
+                allowsSystemPictureInPicture: true,
                 onSingleClick: {
                     engine.togglePlayPause()
                     resetControlsTimer()
@@ -178,11 +181,14 @@ struct ContentView: View {
         if engine.controlsVisible {
             VStack(spacing: 0) {
                 Spacer()
-                LiquidGlassHUD(engine: engine)
-                    .onHover { hovering in
-                        pointerOverTransport = hovering
-                        resetControlsTimer()
-                    }
+                LiquidGlassHUD(engine: engine) { needsVisibility in
+                    transportNeedsVisibility = needsVisibility
+                    resetControlsTimer()
+                }
+                .onHover { hovering in
+                    pointerOverTransport = hovering
+                    resetControlsTimer()
+                }
             }
         }
     }
@@ -557,6 +563,7 @@ struct ContentView: View {
         // Progress is saved and PiP is closed inside unloadMedia; doing both here as well
         // cost two extra UserDefaults persistence passes on the close path.
         engine.controlsVisible = true
+        transportNeedsVisibility = false
         engine.unloadMedia()
     }
 
@@ -633,7 +640,7 @@ struct ContentView: View {
 
     private var shouldHideControls: Bool {
         engine.isPlaying && !engine.hasEnded && !engine.isScrubbing && engine.activeInspectorSheet == nil
-            && !voiceOverEnabled && !pointerOverTransport
+            && !voiceOverEnabled && !pointerOverTransport && !transportNeedsVisibility
     }
 
     private func toggleFullscreen() {
