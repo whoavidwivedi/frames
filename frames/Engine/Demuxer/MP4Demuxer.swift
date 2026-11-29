@@ -176,13 +176,21 @@ nonisolated private final class MP4TrackPlaybackState: @unchecked Sendable {
     let timescale: UInt32
     let samples: [MP4Sample]
     let keyframeIndices: [Int] // 0-based indices of sync samples
+    let canCoalescePCM: Bool
+    private static let packedPCMCodecs: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "FL64", "LPCM", "RAW "]
     var cursor: Int = 0
 
-    init(track: DemuxedTrack, timescale: UInt32, samples: [MP4Sample], keyframeIndices: [Int]) {
+    init(track: DemuxedTrack, timescale: UInt32, samples: [MP4Sample], keyframeIndices: [Int],
+         hasSingleSampleDescription: Bool) {
         self.track = track
         self.timescale = timescale
         self.samples = samples
         self.keyframeIndices = keyframeIndices
+        canCoalescePCM = track.isAudio && hasSingleSampleDescription
+            && Self.packedPCMCodecs.contains(track.codecID.uppercased())
+            && track.pcmFormatFlags & 0x20 == 0
+            && (1...64).contains(track.bitDepth) && track.bitDepth % 8 == 0
+            && (1...32).contains(track.channels)
     }
 
     var currentSample: MP4Sample? {
@@ -190,8 +198,36 @@ nonisolated private final class MP4TrackPlaybackState: @unchecked Sendable {
         return samples[cursor]
     }
 
-    func advance() {
-        cursor += 1
+    func advance(by count: Int) {
+        cursor += count
+    }
+
+    /// Coalesce contiguous, short packed PCM samples into about 20 ms of audio.
+    /// Sample tables can otherwise submit one player-node job per PCM frame.
+    func pcmPacketSampleCount(start: MP4Sample, before competingOffset: UInt64) -> Int {
+        guard canCoalescePCM, start.durationSeconds > 0, start.durationSeconds <= 0.005,
+              start.pts == start.dts else { return 1 }
+        let bytesPerFrame = (track.bitDepth / 8) * track.channels
+        let audioFrames = start.durationSeconds * track.sampleRate
+        guard audioFrames >= 1, audioFrames <= 1024,
+              abs(audioFrames.rounded() - audioFrames) < 0.000001,
+              Int(start.size) == bytesPerFrame * Int(audioFrames.rounded()) else { return 1 }
+
+        let limit = min(1024, Int(0.02 / start.durationSeconds))
+        var count = 1
+        var previous = start
+        while count < limit && cursor + count < samples.count {
+            let sample = samples[cursor + count]
+            let (nextOffset, offsetOverflow) = previous.fileOffset.addingReportingOverflow(UInt64(previous.size))
+            let (nextDTS, timeOverflow) = previous.dts.addingReportingOverflow(Int64(previous.duration))
+            guard !offsetOverflow, !timeOverflow, sample.fileOffset == nextOffset,
+                  sample.fileOffset < competingOffset, sample.dts == nextDTS,
+                  sample.pts == sample.dts, sample.size == start.size,
+                  sample.duration == start.duration else { break }
+            previous = sample
+            count += 1
+        }
+        return count
     }
 
     func seek(to targetSeconds: Double) -> Double {
@@ -394,8 +430,10 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             self.fileSize = 0
         }
 
-        // Establish hardware zero-copy mmap backing across file descriptor
-        if self.fileSize > 0 {
+        // Use fallible reads on removable and network volumes so a lost mount
+        // reaches the feeder's error path instead of faulting a mapped page.
+        let volume = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey])
+        if self.fileSize > 0, volume?.volumeIsLocal == true, volume?.volumeIsInternal == true {
             self.mappedRegion = MappedFileRegion(fd: fd, size: self.fileSize)
         }
 
@@ -717,7 +755,10 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             track: demuxedTrack,
             timescale: mediaTimescale,
             samples: samples,
-            keyframeIndices: keyframeIndices
+            keyframeIndices: keyframeIndices,
+            hasSingleSampleDescription: stsdBox.payload.count >= 8
+                && stsdBox.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian } == 1
+                && stscEntries.allSatisfy { $0.descIndex == 1 }
         )
     }
 
@@ -1176,9 +1217,17 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             adviseBurstPrefetch(offset: sample.fileOffset, length: Self.burstChunkSize)
         }
 
-        chosenTrack.advance()
-
-        let rawPayload = try readRawBytes(offset: sample.fileOffset, count: Int(sample.size))
+        let sampleCount: Int
+        if chosenTrack.canCoalescePCM {
+            let competingOffset = trackPlaybackStates.values.reduce(UInt64.max) { offset, state in
+                state === chosenTrack ? offset : min(offset, state.currentSample?.fileOffset ?? UInt64.max)
+            }
+            sampleCount = chosenTrack.pcmPacketSampleCount(start: sample, before: competingOffset)
+        } else {
+            sampleCount = 1
+        }
+        let rawPayload = try readRawBytes(offset: sample.fileOffset, count: Int(sample.size) * sampleCount)
+        chosenTrack.advance(by: sampleCount)
         var packetData = rawPayload
 
         // For subtitle tracks (tx3g, text, subt), strip container length prefix to deliver clean text
@@ -1195,7 +1244,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             trackNumber: chosenTrack.track.trackNumber,
             pts: sample.ptsSeconds,
             dts: sample.dtsSeconds,
-            duration: sample.durationSeconds,
+            duration: sample.durationSeconds * Double(sampleCount),
             isKeyframe: sample.isKeyframe,
             data: packetData,
             fileOffset: sample.fileOffset

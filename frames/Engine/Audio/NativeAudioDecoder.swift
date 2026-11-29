@@ -80,7 +80,15 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
         self.track = track
         self.sampleRate = track.sampleRate > 0 ? track.sampleRate : 48000.0
         self.channels = track.channels > 0 ? track.channels : 2
-        self.bitDepth = track.bitDepth > 0 ? track.bitDepth : 16
+        let codec = track.codecID.uppercased()
+        let isOffsetBinaryPCM = codec == "RAW "
+        if isOffsetBinaryPCM {
+            self.bitDepth = 8
+        } else if codec == "FL64" {
+            self.bitDepth = 64
+        } else {
+            self.bitDepth = track.bitDepth > 0 ? track.bitDepth : 16
+        }
         
         // Output format: standard multi/stereo 32-bit Float Linear PCM matching track channels
         let sRate = self.sampleRate
@@ -103,22 +111,21 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
         }
         guard let format = avFormat, Int(format.channelCount) == channels else { return nil }
         
-        let codec = track.codecID.uppercased()
         // MP4/QuickTime use four-character PCM sample entries (IN32, IN24,
         // IN16, IF32, ...) rather than Matroska's A_PCM/* IDs. These are raw
         // linear samples, so they must take the PCM path instead of being fed
         // to an AAC AudioConverter, which cannot decode them.
         // IN08 is intentionally excluded: the sample translator handles 16/24/32-bit
         // integer and 32-bit float samples, so an 8-bit entry cannot be decoded here.
-        let pcmSampleEntries: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "LPCM"]
+        let pcmSampleEntries: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "FL64", "LPCM", "RAW "]
         if codec.hasPrefix("A_PCM") || pcmSampleEntries.contains(codec) {
             self.isPCM = true
             // QuickTime v2 lpcm format flags: 0x1 = float, 0x2 = big-endian.
-            self.isFloatPCM = codec.contains("FLOAT") || ["IF32", "FL32"].contains(codec)
+            self.isFloatPCM = codec.contains("FLOAT") || ["IF32", "FL32", "FL64"].contains(codec)
                 || (track.pcmFormatFlags & 0x1) != 0
             // An explicit `enda` box wins over the codec's default byte order.
             let codecBigEndian = codec.contains("/BIG")
-                || ["IN32", "IN24", "IN16", "TWOS", "FL32"].contains(codec)
+                || ["IN32", "IN24", "IN16", "TWOS", "FL32", "FL64"].contains(codec)
             self.isBigEndianPCM = track.pcmBigEndian
                 ?? (codecBigEndian || (track.pcmFormatFlags & 0x2) != 0)
             guard [8, 16, 24, 32, 64].contains(bitDepth),
@@ -126,7 +133,9 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
                   track.pcmFormatFlags & kAudioFormatFlagIsNonInterleaved == 0 else { return nil }
 
             let stride = UInt32(self.channels * bitDepth / 8)
-            var flags = kAudioFormatFlagIsPacked | (isFloatPCM ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger)
+            var flags = kAudioFormatFlagIsPacked
+            if isFloatPCM { flags |= kAudioFormatFlagIsFloat }
+            if !isFloatPCM && !isOffsetBinaryPCM { flags |= kAudioFormatFlagIsSignedInteger }
             if isBigEndianPCM { flags |= kAudioFormatFlagIsBigEndian }
             var source = AudioStreamBasicDescription(
                 mSampleRate: sRate, mFormatID: kAudioFormatLinearPCM, mFormatFlags: flags,
@@ -161,7 +170,7 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
             framesPerPacket = 1024
         } else if codec == "A_OPUS" || codec.contains("OPUS") {
             formatID = kAudioFormatOpus
-            framesPerPacket = 960
+            framesPerPacket = 0
         } else if codec == "A_MPEG/L3" || codec.contains("MP3") {
             formatID = kAudioFormatMPEGLayer3
             framesPerPacket = 1152
@@ -264,8 +273,18 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
             guard let conv = converter else { return nil }
             if isPCM { return decodePCM(data: packet.data, converter: conv) }
             
-            // ALAC/FLAC packets can hold 4096 frames; 3072 was too small and truncated output.
-            let outputFrameCapacity: UInt32 = 4096
+            guard let packetByteCount = UInt32(exactly: packet.data.count), packetByteCount > 0 else { return nil }
+            let opusFrameCount: UInt32
+            if track.isOpus {
+                guard let duration = MatroskaDemuxer.opusPacketDuration(packet.data),
+                      let frameCount = UInt32(exactly: (sampleRate * duration).rounded()),
+                      frameCount > 0 else { return nil }
+                opusFrameCount = frameCount
+            } else {
+                opusFrameCount = 0
+            }
+            // Opus packets can carry up to 120 ms. Size the buffer to the packet.
+            let outputFrameCapacity = opusFrameCount > 0 ? opusFrameCount : 4096
             guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outputFrameCapacity) else {
                 return nil
             }
@@ -277,8 +296,8 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
             feeder.channels = UInt32(self.channels)
             feeder.packetDescPtr.pointee = AudioStreamPacketDescription(
                 mStartOffset: 0,
-                mVariableFramesInPacket: 0,
-                mDataByteSize: UInt32(packet.data.count)
+                mVariableFramesInPacket: opusFrameCount,
+                mDataByteSize: packetByteCount
             )
             feeder.hasSupplied = false
             

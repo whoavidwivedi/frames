@@ -5,6 +5,7 @@ public struct CustomScrubber: View {
 
     @State private var scrubProgress: Double?
     @State private var wasPlayingBeforeScrub = false
+    @State private var scrubGeneration: UInt?
 
     public init(engine: VideoPlayerEngine) {
         self.engine = engine
@@ -14,8 +15,8 @@ public struct CustomScrubber: View {
         let clock = engine.clockStore
         let duration = clock.duration
         let canSeek = duration.isFinite && duration > 0
-        let position = canSeek ? min(max(clock.currentTime / duration, 0), 1) : 0
-        let progress = scrubProgress ?? position
+        let position = canSeek && clock.currentTime.isFinite ? min(max(clock.currentTime / duration, 0), 1) : 0
+        let progress = scrubGeneration == engine.loadGeneration ? scrubProgress ?? position : position
 
         Slider(
             value: Binding(
@@ -23,23 +24,30 @@ public struct CustomScrubber: View {
                 set: { newValue in
                     guard canSeek else { return }
                     let isDragging = scrubProgress != nil
-                    if isDragging { scrubProgress = newValue }
+                    if isDragging {
+                        guard scrubGeneration == engine.loadGeneration else { return }
+                        scrubProgress = newValue
+                    }
                     engine.seek(to: newValue * duration, exact: !isDragging)
                 }
             ),
             in: 0...1,
             onEditingChanged: { editing in
-                guard canSeek else { return }
                 if editing {
+                    guard canSeek else { return }
+                    scrubGeneration = engine.loadGeneration
                     scrubProgress = position
                     wasPlayingBeforeScrub = engine.isPlaying
                     if wasPlayingBeforeScrub { engine.pause() }
                     engine.isScrubbing = true
                 } else if let target = scrubProgress {
+                    let matchesCurrentFile = scrubGeneration == engine.loadGeneration
+                    scrubProgress = nil
+                    scrubGeneration = nil
+                    guard matchesCurrentFile, canSeek else { return }
                     engine.seek(to: target * duration, exact: true)
                     engine.endScrubbing()
                     if wasPlayingBeforeScrub { engine.play() }
-                    scrubProgress = nil
                 }
             }
         )

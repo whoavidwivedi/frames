@@ -42,5 +42,25 @@ nonisolated public struct SubtitleTrack: Sendable, Identifiable, Equatable {
         self.trackNumber = trackNumber
     }
 
+    mutating func insertCue(_ cue: SubtitleCue) {
+        var lower = 0
+        var upper = cues.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if cues[middle].startTime < cue.startTime {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        var insertion = lower
+        while insertion < cues.count && cues[insertion].startTime == cue.startTime {
+            let existing = cues[insertion]
+            if existing.endTime == cue.endTime && existing.text == cue.text { return }
+            insertion += 1
+        }
+        cues.insert(cue, at: insertion)
+    }
+
     public static let off = SubtitleTrack(id: "off", title: "Off")
 }

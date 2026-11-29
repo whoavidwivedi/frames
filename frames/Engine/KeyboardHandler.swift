@@ -260,27 +260,7 @@ public final class KeyboardHandler {
 
             // Capture Frame Snapshot: Command + S (⌘S)
             if isCommand && !isControl && !isOption && keyCode == 1 {
-                Task { @MainActor in
-                    if let currentURL = engine.currentURL {
-                        do {
-                            let metadata = try FrameCaptureEngine.shared.saveFrame(
-                                pixelBuffer: engine.currentFrameBuffer,
-                                videoTitle: currentURL.deletingPathExtension().lastPathComponent,
-                                timestampSeconds: engine.currentTime
-                            )
-                            NotificationCenter.default.post(
-                                name: Notification.Name("FramesSnapshotCapturedNotification"),
-                                object: metadata
-                            )
-                        } catch {
-                            NSLog("Frames: failed to capture snapshot: %@", error.localizedDescription)
-                            NotificationCenter.default.post(
-                                name: .snapshotFailedNotification,
-                                object: error.localizedDescription
-                            )
-                        }
-                    }
-                }
+                Task { @MainActor in await engine.captureSnapshot() }
                 return nil
             }
 

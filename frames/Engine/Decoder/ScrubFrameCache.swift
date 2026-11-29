@@ -31,6 +31,8 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private var frames: [CachedFrame] = []
     private var _maxCapacity: Int
+    private let byteBudget: Int
+    private var cachedBytes = 0
     private var accessCounter: UInt64 = 0
     private var lastConfiguredWidth: Int = 0
     private var lastConfiguredHeight: Int = 0
@@ -78,8 +80,13 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
     
     // MARK: - Lifecycle
     
-    public init(maxCapacity: Int = 48) {
+    public convenience init(maxCapacity: Int = 48) {
+        self.init(maxCapacity: maxCapacity, byteBudget: 64 * 1024 * 1024)
+    }
+
+    init(maxCapacity: Int, byteBudget: Int) {
         self._maxCapacity = max(1, maxCapacity)
+        self.byteBudget = byteBudget
     }
     
     public convenience init(width: Int, height: Int) {
@@ -106,18 +113,8 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
     public func setCapacity(_ newCapacity: Int) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        let clamped = max(1, newCapacity)
-        if _maxCapacity == clamped && frames.count <= clamped {
-            return
-        }
-        _maxCapacity = clamped
-        while frames.count > _maxCapacity {
-            if let lruIdx = frames.indices.min(by: { frames[$0].accessTime < frames[$1].accessTime }) {
-                frames.remove(at: lruIdx)
-            } else {
-                break
-            }
-        }
+        _maxCapacity = max(1, newCapacity)
+        trimToBudget()
     }
     
     public var count: Int {
@@ -136,29 +133,23 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
         accessCounter &+= 1
         let entry = CachedFrame(buffer: buffer, pts: pts, accessTime: accessCounter)
         
-        // Replace existing entry if within 1ms
-        if let idx = frames.firstIndex(where: { abs($0.pts - pts) < 0.001 }) {
-            frames[idx] = entry
-            return
+        if let index = frames.firstIndex(where: { abs($0.pts - pts) < 0.001 }) {
+            cachedBytes -= CVPixelBufferGetDataSize(frames.remove(at: index).buffer)
         }
-        
-        // Insert maintaining sorted PTS order
-        if let insertIdx = frames.firstIndex(where: { $0.pts > pts }) {
-            frames.insert(entry, at: insertIdx)
-        } else {
-            frames.append(entry)
-        }
-        
-        // Evict least-recently-accessed entry if over capacity
-        while frames.count > _maxCapacity {
-            if let lruIdx = frames.indices.min(by: { frames[$0].accessTime < frames[$1].accessTime }) {
-                frames.remove(at: lruIdx)
-            } else {
-                break
-            }
+        let index = frames.firstIndex(where: { $0.pts > pts }) ?? frames.endIndex
+        frames.insert(entry, at: index)
+        cachedBytes += CVPixelBufferGetDataSize(buffer)
+        trimToBudget()
+    }
+
+    // Keep the newest preview even when a single surface exceeds the budget.
+    private func trimToBudget() {
+        while frames.count > _maxCapacity || (frames.count > 1 && cachedBytes > byteBudget) {
+            guard let index = frames.indices.min(by: { frames[$0].accessTime < frames[$1].accessTime }) else { return }
+            cachedBytes -= CVPixelBufferGetDataSize(frames.remove(at: index).buffer)
         }
     }
-    
+
     /// Retrieves the cached frame closest to the target PTS within the specified tolerance.
     public func getFrame(forTargetPTS targetPTS: Double, tolerance: Double = 0.25) -> (buffer: CVPixelBuffer, pts: Double)? {
         os_unfair_lock_lock(&lock)
@@ -211,5 +202,6 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         frames.removeAll(keepingCapacity: true)
+        cachedBytes = 0
     }
 }

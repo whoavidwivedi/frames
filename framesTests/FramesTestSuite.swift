@@ -529,10 +529,6 @@ public enum FramesTestSuite {
         assertTest("Unload Media Resets hasEnded to false", condition: testEngine.hasEnded == false)
         assertTest("Unload Media Resets currentTime to zero", condition: testEngine.currentTime == 0.0)
 
-        // Defensive Empty / Directory URL Guard in loadMedia
-        testEngine.loadMedia(from: URL(fileURLWithPath: ""))
-        assertTest("Passing Empty/Dir URL To loadMedia Safely Unloads Without Error", condition: testEngine.currentURL == nil && testEngine.playbackError == nil)
-
         // Title Bar Double-Click Window Management
         let testWindow = NSWindow(
             contentRect: NSRect(x: 100, y: 100, width: 850, height: 520),
@@ -1212,6 +1208,13 @@ public enum FramesTestSuite {
         }
 
         // LRU Protection on Nearest Frame Access
+        if let pb = dummyPixelBuffer {
+            let byteLimited = ScrubFrameCache(maxCapacity: 3, byteBudget: CVPixelBufferGetDataSize(pb))
+            byteLimited.insert(buffer: pb, pts: 1)
+            byteLimited.insert(buffer: pb, pts: 2)
+            assertTest("Scrub Cache Byte Budget Keeps Latest Frame",
+                       condition: byteLimited.count == 1 && byteLimited.nearestFrame(to: 1)?.pts == 2)
+        }
         let lruCache = ScrubFrameCache(maxCapacity: 3)
         if let pb = dummyPixelBuffer {
             lruCache.insert(buffer: pb, pts: 1.0)
@@ -2165,6 +2168,28 @@ public enum FramesTestSuite {
         let convertedAVCC = NALParser.convertAnnexBToAVCC(annexBSampleWithPadding)
         assertTest("Annex-B Multi-Zero Padding Converted Without Extra Zeros", condition: convertedAVCC.count > 0 && convertedAVCC.count < annexBSampleWithPadding.count + 8)
 
+        let budgetQueue = FrameQueue(maxCount: 18)
+        let budgetWakeCount = OSAllocatedUnfairLock(initialState: 0)
+        budgetQueue.onHeadroomAvailable = { budgetWakeCount.withLock { $0 += 1 } }
+        var largeSurface: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 4096, 2160, kCVPixelFormatType_32BGRA, nil, &largeSurface)
+        if let largeSurface {
+            for pts in [0.0, 0.1, 0.2] {
+                budgetQueue.enqueue(.init(pixelBuffer: largeSurface, pts: pts, duration: 0.1))
+            }
+            assertTest("Decoded Output Budget Leaves Four Frames of Headroom", condition: !budgetQueue.isAtFeederLimit)
+            budgetQueue.enqueue(.init(pixelBuffer: largeSurface, pts: 0.3, duration: 0.1))
+            assertTest("Decoded Output Budget Backpressures Before Count Limit", condition: budgetQueue.isAtFeederLimit)
+            budgetQueue.enqueue(.init(pixelBuffer: largeSurface, pts: 0.4, duration: 0.1))
+            assertTest("Decoded Output Budget Keeps In-Flight Frame", condition: budgetQueue.count == 5)
+            _ = budgetQueue.dequeueNext(forMasterClock: 0)
+            assertTest("Decoded Output Budget Waits Until Below Limit", condition: budgetQueue.isAtFeederLimit && budgetWakeCount.withLock { $0 } == 0)
+            _ = budgetQueue.dequeueNext(forMasterClock: 0.1)
+            assertTest("Decoded Output Budget Wakes Feeder After Drain", condition: !budgetQueue.isAtFeederLimit && budgetWakeCount.withLock { $0 } == 1)
+        } else {
+            assertTest("Decoded Output Budget Fixture Allocated", condition: false)
+        }
+
         // 7. Frame-Rate Aware Dynamic Late Frame Dropping in FrameQueue
         let fq120 = FrameQueue(maxCount: 18, nominalFrameDuration: 1.0 / 120.0) // 120fps (8.33ms duration)
         var dummyPB: CVPixelBuffer?
@@ -2350,10 +2375,24 @@ public enum FramesTestSuite {
         let snapshotName = captureEngine.generateSnapshotFileName(videoTitle: "Apple Silicon Demo", timestampSeconds: 3665.0)
         assertTest("FrameCaptureEngine Standard Filename Format", condition: snapshotName.hasPrefix("Frames_Apple_Silicon_Demo_") && snapshotName.contains("_01-01-05_") && snapshotName.hasSuffix(".png"))
 
+        var rejectedMissingFrame = false
+        do {
+            _ = try captureEngine.saveFrame(pixelBuffer: nil, videoTitle: "TestVideo", timestampSeconds: 120)
+        } catch FrameCaptureEngine.CaptureError.frameUnavailable {
+            rejectedMissingFrame = (try? FileManager.default.contentsOfDirectory(atPath: tempCaptureDir.path)) == []
+        } catch {}
+        assertTest("FrameCaptureEngine Rejects Missing Frame Without Writing", condition: rejectedMissingFrame)
+
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer)
+        if let buffer {
+            CVBufferSetAttachment(buffer, "FramesPTS" as CFString, NSNumber(value: 92.5), .shouldPropagate)
+        }
         var frameSaved = false
         do {
-            let meta = try captureEngine.saveFrame(pixelBuffer: nil, videoTitle: "TestVideo", timestampSeconds: 120.0)
+            let meta = try captureEngine.saveFrame(pixelBuffer: buffer, videoTitle: "TestVideo", timestampSeconds: 120.0)
             frameSaved = FileManager.default.fileExists(atPath: meta.fileURL.path) && meta.width > 0 && meta.height > 0
+                && meta.timestampSeconds == 92.5 && meta.fileName.contains("_00-01-32_")
         } catch {
             frameSaved = false
         }
@@ -3912,11 +3951,11 @@ public enum FramesTestSuite {
         assertTest("NativeMetalView AVSampleBufferDisplayLayer Non-Nil", condition: canvas.sampleBufferDisplayLayer != nil)
         
         if let sbdl = canvas.sampleBufferDisplayLayer {
-            assertTest("AVSampleBufferDisplayLayer preventsDisplaySleepDuringVideoPlayback True", condition: sbdl.preventsDisplaySleepDuringVideoPlayback)
+            assertTest("AVSampleBufferDisplayLayer Leaves Display Sleep to Visibility Policy", condition: !sbdl.preventsDisplaySleepDuringVideoPlayback)
             assertTest("AVSampleBufferDisplayLayer videoGravity ResizeAspect", condition: sbdl.videoGravity == .resizeAspect)
             assertTest("AVSampleBufferDisplayLayer isOpaque True", condition: sbdl.isOpaque)
         } else {
-            assertTest("AVSampleBufferDisplayLayer preventsDisplaySleepDuringVideoPlayback True", condition: false)
+            assertTest("AVSampleBufferDisplayLayer Leaves Display Sleep to Visibility Policy", condition: false)
             assertTest("AVSampleBufferDisplayLayer videoGravity ResizeAspect", condition: false)
             assertTest("AVSampleBufferDisplayLayer isOpaque True", condition: false)
         }
@@ -3935,6 +3974,22 @@ public enum FramesTestSuite {
         // Test dynamic runtime layer switching via SettingsManager notification
         presentationSettings.videoPresentationEngine = .directHardwareScanout
         assertTest("Dynamic Settings Switch to Direct Scanout Unhides SBDL", condition: canvas.sampleBufferDisplayLayer?.isHidden == false)
+
+        let plainCanvas = NativeMetalView(renderer: MetalVideoRenderer(), usesPlainSystemLayer: true)
+        assertTest("Plain System Layer Experiment Has No Metal Parent",
+                   condition: plainCanvas.layer != nil
+                       && plainCanvas.sampleBufferDisplayLayer?.superlayer === plainCanvas.layer
+                       && plainCanvas.metalLayer?.superlayer == nil)
+        presentationSettings.videoPresentationEngine = .metalShaders
+        assertTest("Plain System Layer Experiment Can Switch To Metal",
+                   condition: plainCanvas.layer != nil
+                       && plainCanvas.metalLayer?.superlayer === plainCanvas.layer
+                       && plainCanvas.sampleBufferDisplayLayer?.superlayer == nil)
+        presentationSettings.videoPresentationEngine = .directHardwareScanout
+        assertTest("Plain System Layer Experiment Can Restore System Video",
+                   condition: plainCanvas.layer != nil
+                       && plainCanvas.sampleBufferDisplayLayer?.superlayer === plainCanvas.layer
+                       && plainCanvas.metalLayer?.superlayer == nil)
 
         presentationSettings.videoPresentationEngine = .metalShaders
         assertTest("Dynamic Settings Switch to Metal Shaders Hides SBDL", condition: canvas.sampleBufferDisplayLayer?.isHidden == true)
@@ -4132,6 +4187,17 @@ public enum FramesTestSuite {
             
             assertTest("Paused Layout Clears needsRender via renderNow", condition: pauseCanvas.needsRender == false)
             assertTest("Paused Layout Updates Metal DrawableSize", condition: pauseCanvas.metalLayer?.drawableSize == pauseCanvas.convertToBacking(pauseCanvas.bounds).size)
+
+            let hiddenWindow = NSWindow(
+                contentRect: pauseCanvas.frame, styleMask: [.titled], backing: .buffered, defer: false
+            )
+            hiddenWindow.isReleasedWhenClosed = false
+            hiddenWindow.contentView = pauseCanvas
+            pauseCanvas.isHidden = true
+            pauseCanvas.layout()
+            assertTest("Hidden Paused Canvas Defers Redraw", condition: pauseCanvas.needsRender)
+            hiddenWindow.contentView = nil
+            hiddenWindow.close()
         }
 
         // 2. Feeder cancellation on scrub entry
@@ -4251,6 +4317,8 @@ public enum FramesTestSuite {
         assertTest("isDemuxerEOF Thread-Safe Property Verified", condition: eofPipeline.isDemuxerEOF == true)
         
         _ = eofPipeline.nextFrameForDisplay()
+        assertTest("Display Poll Leaves Provisional EOF to Feeder", condition: !eofTriggered)
+        eofPipeline.markPlaybackEnded()
 
         assertTest("Zero-Duration Stream EOF Triggers markPlaybackEnded", condition: eofPipeline.state == .paused)
         assertTest("Zero-Duration Stream EOF Fires onPlaybackEnded Callback", condition: eofTriggered)

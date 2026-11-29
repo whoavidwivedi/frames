@@ -57,14 +57,17 @@ public final class VideoPlayerEngine {
 
     @ObservationIgnored
     private var _currentTime: Double = 0.0
+    private(set) var playbackPositionRevision: UInt64 = 0
 
     public var currentTime: Double {
         get {
             _currentTime
         }
         set {
+            let positionChangedWhilePaused = !isPlaying && _currentTime != newValue
             _currentTime = newValue
             clockStore.update(currentTime: newValue)
+            if positionChangedWhilePaused { playbackPositionRevision &+= 1 }
         }
     }
 
@@ -130,7 +133,10 @@ public final class VideoPlayerEngine {
     public var selectedAudioTrack: AudioTrack?
 
     public var availableSubtitleTracks: [SubtitleTrack] = [SubtitleTrack.off]
-    public var selectedSubtitleTrack: SubtitleTrack = SubtitleTrack.off
+    @ObservationIgnored private var subtitlePrefixEndTimes: [Double]?
+    public var selectedSubtitleTrack: SubtitleTrack = SubtitleTrack.off {
+        didSet { subtitlePrefixEndTimes = nil }
+    }
     public var activeSubtitleText: String = ""
     public var subtitleDelay: Double = 0.0 // in seconds
     public var subtitleFontSize: CGFloat = CGFloat(SettingsManager.shared.subtitleFontSize) {
@@ -156,9 +162,45 @@ public final class VideoPlayerEngine {
         return nativePipeline.renderer?.currentBuffer
     }
 
+    func captureSnapshot() async {
+        guard let url = currentURL else { return }
+        let generation = loadGeneration
+        let title = url.deletingPathExtension().lastPathComponent
+        do {
+            let metadata: FrameCaptureEngine.SnapshotMetadata
+            if isNativePipelineActive {
+                metadata = try FrameCaptureEngine.shared.saveFrame(
+                    pixelBuffer: currentFrameBuffer, videoTitle: title, timestampSeconds: currentTime
+                )
+            } else {
+                guard let item = player.currentItem, item.status == .readyToPlay else {
+                    throw FrameCaptureEngine.CaptureError.frameUnavailable
+                }
+                let requestedTime = item.currentTime()
+                guard requestedTime.isNumeric else { throw FrameCaptureEngine.CaptureError.frameUnavailable }
+                let generator = AVAssetImageGenerator(asset: item.asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                let (image, actualTime) = try await generator.image(at: requestedTime)
+                guard loadGeneration == generation, player.currentItem === item else { return }
+                metadata = try FrameCaptureEngine.shared.saveImage(
+                    image, videoTitle: title, timestampSeconds: actualTime.seconds
+                )
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name("FramesSnapshotCapturedNotification"), object: metadata
+            )
+        } catch {
+            guard loadGeneration == generation else { return }
+            NotificationCenter.default.post(name: .snapshotFailedNotification, object: error.localizedDescription)
+        }
+    }
+
     // MARK: - Native Metal & Demuxer Pipeline (Zero-Copy Apple Silicon)
     public let nativePipeline = PlaybackPipeline()
     public private(set) var isNativePipelineActive: Bool = false
+    public private(set) var isAudioOnly = false
     public private(set) var playbackError: String?
 
     public enum InspectorSheet: String, Identifiable {
@@ -175,9 +217,10 @@ public final class VideoPlayerEngine {
     private var statusObserver: NSKeyValueObservation?
     private var timeControlStatusObserver: NSKeyValueObservation?
     private var itemDidPlayToEndObserver: NSObjectProtocol?
+    private var itemFailedToPlayObserver: NSObjectProtocol?
     private var bufferingTimer: Timer?
     private let securityBox = SecurityScopedBox()
-    private var loadGeneration: UInt = 0
+    private(set) var loadGeneration: UInt = 0
     private var seekGeneration: UInt = 0
     private var pendingInitialSeekTime: Double?
 
@@ -255,6 +298,8 @@ public final class VideoPlayerEngine {
         selectedSubtitleTrack = SubtitleTrack.off
         availableAudioTracks = []
         selectedAudioTrack = nil
+        audioTrackSelectionError = nil
+        isAudioOnly = false
         metadata = VideoMetadata()
         nativePipeline.renderer?.preferredAspectRatio = nil
         activeInspectorSheet = nil
@@ -262,20 +307,19 @@ public final class VideoPlayerEngine {
 
         if pipelineToStop {
             nativePipeline.stopDeferringHeavyTeardown()
+            nativePipeline.releaseRenderer()
         }
     }
 
     // MARK: - Loading Media
     public func loadMedia(from url: URL, initialSeekTime: Double? = nil, autoPlay: Bool = true) {
-        // Defensive check: if empty or a directory (except HLS movpkg bundles), unload cleanly
-        var isDir: ObjCBool = false
-        let fileExists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-        if url.path.isEmpty || (fileExists && isDir.boolValue && url.pathExtension.lowercased() != "movpkg") {
+        guard !url.path.isEmpty else {
             unloadMedia()
             return
         }
 
-        pendingPlaybackIntent = nil
+        playbackSignposter.emitEvent("Open Requested")
+        pendingPlaybackIntent = autoPlay
         loadGeneration &+= 1
         let generation = loadGeneration
         clearPlayerItemObservers()
@@ -286,11 +330,13 @@ public final class VideoPlayerEngine {
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
+        isAudioOnly = false
         metadata = VideoMetadata()
         nativePipeline.renderer?.preferredAspectRatio = nil
 
         if isNativePipelineActive {
             nativePipeline.stopDeferringHeavyTeardown()
+            nativePipeline.releaseRenderer()
             isNativePipelineActive = false
         }
 
@@ -317,19 +363,40 @@ public final class VideoPlayerEngine {
         self.selectedAudioTrack = nil
         self.playbackError = nil
 
-        // Milestone 2 Unified Playback Core: Route all supported media containers
-        // (MKV, WebM, MKA, MP4, MOV, M4V, 3GP) to the zero-copy Apple Silicon native pipeline.
-        if canUseNativePipeline(for: url) {
-            startNativePipeline(url: url, autoPlay: autoPlay)
-            return
-        }
+        Task { [weak self] in
+            let (isDirectory, containerType) = await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let isDirectory = url.isFileURL && url.pathExtension.lowercased() != "movpkg"
+                    && (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                return (isDirectory, isDirectory ? .unknown : PlaybackPipeline.probeContainerType(at: url))
+            }.value
+            guard let self, loadGeneration == generation else { return }
+            if isDirectory {
+                unloadMedia()
+                return
+            }
 
-        loadAVPlayerPipeline(url: url, initialSeekTime: initialSeekTime, generation: generation, autoPlay: autoPlay)
+            let shouldPlay = pendingPlaybackIntent ?? autoPlay
+            // Allow matched measurements of the system and native players
+            // against the same ISO media file and the same app build.
+            let measureSystemPlayer = containerType == .mp4
+                && ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_SYSTEM_PLAYER"] == "1"
+            if containerType != .unknown && !measureSystemPlayer {
+                startNativePipeline(url: url, autoPlay: shouldPlay, containerType: containerType)
+            } else {
+                pendingPlaybackIntent = nil
+                isPlaying = false
+                loadAVPlayerPipeline(url: url, initialSeekTime: pendingInitialSeekTime,
+                                     generation: generation, autoPlay: shouldPlay)
+            }
+        }
     }
 
     /// Secondary fallback pipeline leveraging AVFoundation for streaming protocols
     /// and formats outside of Frames' native binary demuxer suite.
     private func loadAVPlayerPipeline(url: URL, initialSeekTime: Double?, generation: UInt, autoPlay: Bool, nativeError: String? = nil) {
+        playbackSignposter.emitEvent("System Player Selected")
         self.isNativePipelineActive = false
 
         let asset = AVURLAsset(url: url)
@@ -496,6 +563,7 @@ public final class VideoPlayerEngine {
         lastSyncTime = clamped
         lastSyncDate = Date()
         displayTime = clamped
+        if isPlaying { playbackPositionRevision &+= 1 }
 
         if pendingPlaybackIntent != nil || (!isNativePipelineActive && player.currentItem?.status == .unknown) {
             pendingInitialSeekTime = clamped
@@ -568,9 +636,7 @@ public final class VideoPlayerEngine {
     public func stepFrame(forward: Bool) {
         pause()
         if isNativePipelineActive {
-            let frameDuration = nativePipeline.nominalFrameDuration
-            let target = currentTime + (forward ? frameDuration : -frameDuration)
-            seek(to: max(0, target), exact: true)
+            nativePipeline.stepFrame(forward: forward)
         } else {
             player.currentItem?.step(byCount: forward ? 1 : -1)
         }
@@ -612,7 +678,8 @@ public final class VideoPlayerEngine {
         guard let item = player.currentItem else { return }
 
         Task {
-            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+               player.currentItem === item, selectedSubtitleTrack.id == track.id {
                 if let avOption = track.avOption {
                     item.select(avOption, in: group)
                 } else {
@@ -625,38 +692,58 @@ public final class VideoPlayerEngine {
     }
 
     public func loadExternalSubtitleFile(from url: URL) {
+        let generation = loadGeneration
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Self.readExternalSubtitleFile(from: url) }
+            }.value
+            guard let self, self.loadGeneration == generation else { return }
+            switch result {
+            case .success(let track): self.addExternalSubtitleTrack(track)
+            case .failure(let error): print("Failed to read subtitle file: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    nonisolated static func readExternalSubtitleFile(from url: URL) throws -> SubtitleTrack {
         let didStart = url.startAccessingSecurityScopedResource()
         defer {
             if didStart { url.stopAccessingSecurityScopedResource() }
         }
 
-        do {
-            let content = try String(contentsOf: url, encoding: .utf8)
-            let cues = SubtitleParser.parse(content: content)
-            let trackName = url.deletingPathExtension().lastPathComponent
-            let newTrack = SubtitleTrack(
-                id: UUID().uuidString,
-                title: trackName + " (External)",
-                languageCode: "ext",
-                isExternal: true,
-                cues: cues
-            )
-            availableSubtitleTracks.append(newTrack)
-            selectSubtitleTrack(newTrack)
-        } catch {
-            print("Failed to read subtitle file: \(error.localizedDescription)")
-        }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let cues = SubtitleParser.parse(content: content)
+        guard !cues.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return SubtitleTrack(
+            id: UUID().uuidString,
+            title: url.deletingPathExtension().lastPathComponent + " (External)",
+            languageCode: "ext",
+            isExternal: true,
+            cues: cues
+        )
+    }
+
+    func addExternalSubtitleTrack(_ track: SubtitleTrack) {
+        availableSubtitleTracks.append(track)
+        selectSubtitleTrack(track)
     }
 
     private func checkForExternalSubtitles(videoURL: URL) {
-        let base = videoURL.deletingPathExtension()
-        let extensions = ["srt", "vtt"]
-        for ext in extensions {
-            let candidateURL = base.appendingPathExtension(ext)
-            if FileManager.default.fileExists(atPath: candidateURL.path) {
-                loadExternalSubtitleFile(from: candidateURL)
-                break
-            }
+        guard !availableSubtitleTracks.contains(where: \.isExternal) else { return }
+        let generation = loadGeneration
+        Task { [weak self] in
+            let foundTrack = await Task.detached(priority: .utility) { () -> SubtitleTrack? in
+                let base = videoURL.deletingPathExtension()
+                for ext in SubtitleParser.sidecarExtensions {
+                    if let track = try? Self.readExternalSubtitleFile(from: base.appendingPathExtension(ext)) {
+                        return track
+                    }
+                }
+                return nil
+            }.value
+            guard let self, let foundTrack, self.loadGeneration == generation,
+                  !self.availableSubtitleTracks.contains(where: \.isExternal) else { return }
+            self.addExternalSubtitleTrack(foundTrack)
         }
     }
 
@@ -682,12 +769,24 @@ public final class VideoPlayerEngine {
                     hi = mid - 1
                 }
             }
-            let newText: String
-            if found >= 0 && adjustedTime <= cues[found].endTime {
-                newText = cues[found].text
-            } else {
-                newText = ""
+            // Cached prefix maxima let ordinary gaps skip all expired cues.
+            if subtitlePrefixEndTimes == nil {
+                var end = -Double.infinity
+                subtitlePrefixEndTimes = cues.map { cue in
+                    end = max(end, cue.endTime)
+                    return end
+                }
             }
+            var activeLines: [String] = []
+            if let endTimes = subtitlePrefixEndTimes {
+                while found >= 0 && endTimes[found] >= adjustedTime {
+                    if cues[found].endTime >= adjustedTime {
+                        activeLines.append(cues[found].text)
+                    }
+                    found -= 1
+                }
+            }
+            let newText = activeLines.reversed().joined(separator: "\n")
             if activeSubtitleText != newText {
                 activeSubtitleText = newText
             }
@@ -697,16 +796,28 @@ public final class VideoPlayerEngine {
     }
 
     // MARK: - Audio Tracks Management
+    public private(set) var audioTrackSelectionError: String?
+
     public func selectAudioTrack(_ track: AudioTrack) {
-        selectedAudioTrack = track
+        audioTrackSelectionError = nil
 
         if isNativePipelineActive {
             if let trackNumber = track.trackNumber {
+                nativePipeline.onAudioTrackSelection = { [weak self] number, succeeded in
+                    guard let self, self.isNativePipelineActive,
+                          let candidate = self.availableAudioTracks.first(where: { $0.trackNumber == number }) else { return }
+                    if succeeded {
+                        self.selectedAudioTrack = candidate
+                    } else {
+                        self.audioTrackSelectionError = "Frames couldn’t decode \(candidate.title). The previous track is still selected."
+                    }
+                }
                 nativePipeline.selectAudioTrack(trackNumber: trackNumber)
             }
             return
         }
 
+        selectedAudioTrack = track
         guard let item = player.currentItem else { return }
 
         if let option = track.avOption {
@@ -807,9 +918,7 @@ public final class VideoPlayerEngine {
                         self.seek(to: seekTime, exact: true)
                     }
                 } else if playerItem.status == .failed {
-                    self.updateBufferingStatus(false)
-                    self.isPlaying = false
-                    self.playbackError = nativeError ?? playerItem.error?.localizedDescription ?? "macOS cannot decode this media on this Mac."
+                    self.reportSystemPlaybackFailure(playerItem.error, nativeError: nativeError)
                 }
             }
         }
@@ -821,6 +930,18 @@ public final class VideoPlayerEngine {
                 guard let self, self.loadGeneration == generation, self.player.currentItem === item, item.status != .failed else { return }
                 self.isPlaying = (p.timeControlStatus == .playing)
                 self.updateBufferingStatus(p.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+            }
+        }
+
+        itemFailedToPlayObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == generation, self.player.currentItem === item else { return }
+                self.reportSystemPlaybackFailure(error ?? item.error, nativeError: nativeError)
             }
         }
 
@@ -836,6 +957,13 @@ public final class VideoPlayerEngine {
         }
     }
 
+    private func reportSystemPlaybackFailure(_ error: Error?, nativeError: String?) {
+        player.pause()
+        updateBufferingStatus(false)
+        isPlaying = false
+        playbackError = nativeError ?? error?.localizedDescription ?? "macOS cannot decode this media on this Mac."
+    }
+
     private func clearPlayerItemObservers() {
         bufferingTimer?.invalidate()
         bufferingTimer = nil
@@ -847,6 +975,10 @@ public final class VideoPlayerEngine {
             NotificationCenter.default.removeObserver(endObserver)
         }
         itemDidPlayToEndObserver = nil
+        if let failureObserver = itemFailedToPlayObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
+        }
+        itemFailedToPlayObserver = nil
     }
 
     public func canUseNativePipeline(for url: URL) -> Bool {
@@ -861,13 +993,14 @@ public final class VideoPlayerEngine {
     /// Launches the zero-copy Apple Silicon native pipeline (Metal + VideoToolbox).
     /// If the native demuxer or hardware decoder rejects the stream, it gracefully
     /// falls back to AVFoundation without interrupting user playback.
-    private func startNativePipeline(url: URL, autoPlay: Bool = true) {
+    private func startNativePipeline(url: URL, autoPlay: Bool, containerType: PlaybackPipeline.ContainerType) {
         loadGeneration &+= 1
         let generation = loadGeneration
         clearPlayerItemObservers()
         isScrubbing = false
         player.pause()
         player.replaceCurrentItem(with: nil)
+        nativePipeline.prepareRenderer()
         isNativePipelineActive = true
         isPlaying = false
         isBuffering = false
@@ -881,7 +1014,7 @@ public final class VideoPlayerEngine {
 
         Task { [weak self] in
             guard let self, loadGeneration == generation, currentURL == url else { return }
-            let success = await nativePipeline.load(url: url)
+            let success = await nativePipeline.load(url: url, containerType: containerType)
             guard loadGeneration == generation, currentURL == url else {
                 // A newer load (or unload) owns the pipeline now; do not touch
                 // nativePipeline here or we corrupt its load token / subsystems.
@@ -900,12 +1033,14 @@ public final class VideoPlayerEngine {
                 let reason: String?
                 if case .error(let message) = self.nativePipeline.state { reason = message } else { reason = nil }
                 self.nativePipeline.stopDeferringHeavyTeardown()
+                self.nativePipeline.releaseRenderer()
                 self.isNativePipelineActive = false
                 self.loadAVPlayerPipeline(url: url, initialSeekTime: initialSeekTime, generation: generation,
                                           autoPlay: autoPlay, nativeError: reason)
                 return
             }
 
+            playbackSignposter.emitEvent("Native Player Ready")
             duration = nativePipeline.duration
             metadata.duration = nativePipeline.duration
             nativePipeline.setVolume(isMuted ? 0.0 : volume)
@@ -929,15 +1064,11 @@ public final class VideoPlayerEngine {
                 ))
             }
             self.availableAudioTracks = audios
-            if let preferred = audios.first(where: { $0.trackNumber == self.nativePipeline.activeAudioTrackNumber }) {
-                self.selectedAudioTrack = preferred
-                if let tNum = preferred.trackNumber {
-                    self.nativePipeline.selectAudioTrack(trackNumber: tNum)
-                }
-            } else if let defaultTrack = self.nativePipeline.demuxedAudioTracks.first(where: { $0.isDefault }) ?? self.nativePipeline.demuxedAudioTracks.first {
-                self.selectedAudioTrack = audios.first(where: { $0.trackNumber == defaultTrack.trackNumber }) ?? audios.first
-            } else {
-                self.selectedAudioTrack = audios.first
+            self.selectedAudioTrack = audios.first { $0.trackNumber == self.nativePipeline.activeAudioTrackNumber }
+            if let selected = self.selectedAudioTrack,
+               let preferred = audios.first(where: { $0.trackNumber == self.nativePipeline.preferredAudioTrackNumber }),
+               preferred.id != selected.id {
+                self.audioTrackSelectionError = "Frames couldn’t decode \(preferred.title). Playing \(selected.title) instead."
             }
 
             // Extract subtitle tracks from native demuxer
@@ -955,8 +1086,9 @@ public final class VideoPlayerEngine {
                     trackNumber: t.trackNumber
                 ))
             }
-            self.availableSubtitleTracks = subs
-            self.selectedSubtitleTrack = SubtitleTrack.off
+            let externalSelection = self.selectedSubtitleTrack.isExternal ? self.selectedSubtitleTrack : nil
+            self.availableSubtitleTracks = subs + self.availableSubtitleTracks.filter(\.isExternal)
+            self.selectedSubtitleTrack = externalSelection ?? SubtitleTrack.off
 
             // Inspect video metadata from demuxer
             if let vTrack = self.nativePipeline.selectedVideoTrack {
@@ -979,26 +1111,23 @@ public final class VideoPlayerEngine {
                 self.metadata.decoderImplementationName = self.nativePipeline.decoderImplementationName
             }
 
-            self.nativePipeline.onSubtitleCue = { [weak self] cue in
-                    guard let self else { return }
-                    let activeTrackNum = self.nativePipeline.activeSubtitleTrackNumber
-                    if let activeTrackNum {
-                        if let idx = self.availableSubtitleTracks.firstIndex(where: { $0.trackNumber == activeTrackNum }) {
-                            if !self.availableSubtitleTracks[idx].cues.contains(where: { abs($0.startTime - cue.startTime) < 0.1 }) {
-                                self.availableSubtitleTracks[idx].cues.append(cue)
-                            }
-                        }
-                    }
-                    guard self.selectedSubtitleTrack.id != SubtitleTrack.off.id else { return }
-                    if self.selectedSubtitleTrack.trackNumber == activeTrackNum {
-                        if !self.selectedSubtitleTrack.cues.contains(where: { abs($0.startTime - cue.startTime) < 0.1 }) {
-                            self.selectedSubtitleTrack.cues.append(cue)
-                        }
-                        if self.currentTime >= cue.startTime && self.currentTime <= cue.endTime {
-                            self.activeSubtitleText = cue.text
-                        }
-                    }
+            self.nativePipeline.onSubtitleCue = { [weak self] trackNumber, cue in
+                guard let self, self.loadGeneration == generation,
+                      let index = self.availableSubtitleTracks.firstIndex(where: { $0.trackNumber == trackNumber }) else { return }
+                self.availableSubtitleTracks[index].insertCue(cue)
+                if self.selectedSubtitleTrack.trackNumber == trackNumber {
+                    self.selectedSubtitleTrack = self.availableSubtitleTracks[index]
+                    self.updateActiveSubtitle(at: self.currentTime)
                 }
+            }
+
+            nativePipeline.onStateChange = { [weak self] state in
+                guard let self, self.loadGeneration == generation,
+                      case .error(let message) = state else { return }
+                self.isPlaying = false
+                self.updateBufferingStatus(false)
+                self.playbackError = message
+            }
 
             nativePipeline.onPlaybackEnded = { [weak self] in
                     self?.markPlaybackEnded()
@@ -1027,31 +1156,30 @@ public final class VideoPlayerEngine {
         meta.title = url.deletingPathExtension().lastPathComponent
         meta.container = url.pathExtension.uppercased()
 
-        if let resources = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let size = resources.fileSize {
-            meta.fileSize = Int64(size)
+        if url.isFileURL {
+            let size = await Task.detached(priority: .utility) {
+                try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            }.value
+            if let size { meta.fileSize = Int64(size) }
         }
 
         if let durationTime = try? await asset.load(.duration) {
             let secs = durationTime.seconds
             if !secs.isNaN && !secs.isInfinite && secs > 0 {
                 meta.duration = secs
-                if self.duration <= 0 {
-                    self.duration = secs
-                }
                 if meta.fileSize > 0 && secs > 0 {
                     meta.bitrate = Double(meta.fileSize * 8) / secs
                 }
             }
         }
 
-        if let videoTracks = try? await asset.loadTracks(withMediaType: .video),
-           let videoTrack = videoTracks.first {
+        let tracks = try? await asset.load(.tracks)
+        let audioOnly = tracks.map { tracks in
+            tracks.contains { $0.mediaType == .audio } && !tracks.contains { $0.mediaType == .video }
+        } ?? false
+        if let videoTrack = tracks?.first(where: { $0.mediaType == .video }) {
             if let size = try? await videoTrack.load(.naturalSize) {
                 meta.naturalSize = size
-                if size.width > 0 && size.height > 0 {
-                    self.nativePipeline.renderer?.preferredAspectRatio = Float(size.width / size.height)
-                }
             }
             if let rate = try? await videoTrack.load(.nominalFrameRate) {
                 meta.frameRate = rate
@@ -1077,6 +1205,8 @@ public final class VideoPlayerEngine {
         }
 
         guard loadGeneration == generation, currentURL == url else { return }
+        isAudioOnly = audioOnly
+        if duration <= 0, meta.duration > 0 { duration = meta.duration }
         self.metadata = meta
     }
 
@@ -1203,8 +1333,13 @@ public final class VideoPlayerEngine {
         }
 
         guard loadGeneration == generation, player.currentItem === item else { return }
-        self.availableSubtitleTracks = subs
-        self.selectedSubtitleTrack = detectedSelectedSub ?? SubtitleTrack.off
+        let externalSelection = self.selectedSubtitleTrack.isExternal ? self.selectedSubtitleTrack : nil
+        self.availableSubtitleTracks = subs + self.availableSubtitleTracks.filter(\.isExternal)
+        if let externalSelection {
+            self.selectSubtitleTrack(externalSelection)
+        } else {
+            self.selectedSubtitleTrack = detectedSelectedSub ?? SubtitleTrack.off
+        }
     }
 
     private func friendlyCodecName(_ fourCC: String) -> String {

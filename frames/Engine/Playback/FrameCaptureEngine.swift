@@ -25,13 +25,13 @@ public final class FrameCaptureEngine {
     public enum CaptureError: Error, LocalizedError {
         case imageCreationFailed
         case encodingFailed
-        case placeholderCreationFailed
+        case frameUnavailable
 
         public var errorDescription: String? {
             switch self {
             case .imageCreationFailed: return "Could not create an image from the current video frame."
             case .encodingFailed: return "Could not encode the video frame as PNG."
-            case .placeholderCreationFailed: return "Could not create a fallback snapshot image."
+            case .frameUnavailable: return "The current video frame is unavailable for capture."
             }
         }
     }
@@ -81,51 +81,31 @@ public final class FrameCaptureEngine {
         videoTitle: String,
         timestampSeconds: Double
     ) throws -> SnapshotMetadata {
+        guard let buffer = pixelBuffer else { throw CaptureError.frameUnavailable }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+
+        let ciImage = CIImage(cvPixelBuffer: buffer)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else {
+            throw CaptureError.imageCreationFailed
+        }
+        let framePTS = CVBufferCopyAttachment(buffer, "FramesPTS" as CFString, nil) as? NSNumber
+        return try saveImage(cgImage, videoTitle: videoTitle, timestampSeconds: framePTS?.doubleValue ?? timestampSeconds)
+    }
+
+    func saveImage(_ image: CGImage, videoTitle: String, timestampSeconds: Double) throws -> SnapshotMetadata {
+        guard timestampSeconds.isFinite, timestampSeconds < Double(Int.max) else {
+            throw CaptureError.frameUnavailable
+        }
         let destinationDir = try ensureDestinationDirectoryExists()
         let fileName = generateSnapshotFileName(videoTitle: videoTitle, timestampSeconds: timestampSeconds)
         let fileURL = destinationDir.appendingPathComponent(fileName)
-
-        var imageWidth = 0
-        var imageHeight = 0
-
-        if let buffer = pixelBuffer {
-            CVPixelBufferLockBaseAddress(buffer, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-
-            imageWidth = CVPixelBufferGetWidth(buffer)
-            imageHeight = CVPixelBufferGetHeight(buffer)
-
-            let ciImage = CIImage(cvPixelBuffer: buffer)
-            let context = CIContext(options: [.useSoftwareRenderer: false])
-            guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else {
-                throw CaptureError.imageCreationFailed
-            }
-            let bitmapRep = NSBitmapImageRep(cgImage: cgImage)
-            guard let pngData = bitmapRep.representation(using: .png, properties: [:]) else {
-                throw CaptureError.encodingFailed
-            }
-            try pngData.write(to: fileURL, options: .atomic)
-        } else {
-            // Fallback placeholder PNG generation if no buffer active (e.g. paused on unsupported frame)
-            imageWidth = 1920
-            imageHeight = 1080
-            let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: imageWidth,
-                pixelsHigh: imageHeight,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: imageWidth * 4,
-                bitsPerPixel: 32
-            )
-            guard let rep = rep, let data = rep.representation(using: .png, properties: [:]) else {
-                throw CaptureError.placeholderCreationFailed
-            }
-            try data.write(to: fileURL, options: .atomic)
+        let bitmapRep = NSBitmapImageRep(cgImage: image)
+        guard let pngData = bitmapRep.representation(using: .png, properties: [:]) else {
+            throw CaptureError.encodingFailed
         }
+        try pngData.write(to: fileURL, options: .atomic)
 
         let totalSeconds = Int(max(0, timestampSeconds))
         let formattedTime = String(format: "%02d:%02d:%02d", totalSeconds / 3600, (totalSeconds % 3600) / 60, totalSeconds % 60)
@@ -135,8 +115,8 @@ public final class FrameCaptureEngine {
             fileURL: fileURL,
             timestampSeconds: timestampSeconds,
             formattedTime: formattedTime,
-            width: imageWidth,
-            height: imageHeight
+            width: image.width,
+            height: image.height
         )
     }
 

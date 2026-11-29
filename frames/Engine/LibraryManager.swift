@@ -4,27 +4,57 @@ import AVFoundation
 import AppKit
 
 private actor MetadataLoadGate {
-    private var availableSlots: Int
+    private let maxConcurrentLoads: Int
+    private let respectsPowerPolicy: Bool
+    private var activeLoads = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var recoveryTask: Task<Void, Never>?
+    private var recovering = false
 
-    init(maxConcurrentLoads: Int) {
-        self.availableSlots = maxConcurrentLoads
+    init(maxConcurrentLoads: Int, respectsPowerPolicy: Bool) {
+        self.maxConcurrentLoads = maxConcurrentLoads
+        self.respectsPowerPolicy = respectsPowerPolicy
+    }
+
+    private var shouldDefer: Bool {
+        guard respectsPowerPolicy else { return false }
+        let process = ProcessInfo.processInfo
+        return process.isLowPowerModeEnabled || process.thermalState == .serious || process.thermalState == .critical
     }
 
     func acquire() async {
-        guard availableSlots == 0 else {
-            availableSlots -= 1
-            return
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+            admitWaitingLoads()
         }
-        await withCheckedContinuation { waiters.append($0) }
     }
 
     func release() {
-        if let waiter = waiters.first {
-            waiters.removeFirst()
-            waiter.resume()
-        } else {
-            availableSlots += 1
+        activeLoads -= 1
+        admitWaitingLoads()
+    }
+
+    func powerConditionsChanged() {
+        recoveryTask?.cancel()
+        recovering = true
+        guard !shouldDefer else { return }
+        recoveryTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch {
+                return
+            }
+            recovering = false
+            recoveryTask = nil
+            admitWaitingLoads()
+        }
+    }
+
+    private func admitWaitingLoads() {
+        guard !recovering, !shouldDefer else { return }
+        while activeLoads < maxConcurrentLoads, !waiters.isEmpty {
+            activeLoads += 1
+            waiters.removeFirst().resume()
         }
     }
 }
@@ -32,6 +62,8 @@ private actor MetadataLoadGate {
 @MainActor
 final class LibraryDirectoryWatcher {
     private var watchedDescriptors: [String: (source: DispatchSourceFileSystemObject, fd: Int32)] = [:]
+    private var requestedPaths: Set<String> = []
+    private var pendingPaths: Set<String> = []
     private var debounceWorkItem: DispatchWorkItem?
     private let queue = DispatchQueue(label: "app.frames.directorywatcher", qos: .utility)
     private let onChange: @MainActor () -> Void
@@ -41,27 +73,38 @@ final class LibraryDirectoryWatcher {
     }
 
     func updateWatchedPaths(_ paths: Set<String>) {
+        requestedPaths = paths
         let currentPaths = Set(watchedDescriptors.keys)
         let toRemove = currentPaths.subtracting(paths)
         for path in toRemove {
             stopWatching(path: path)
         }
 
-        let toAdd = paths.subtracting(currentPaths)
+        let toAdd = paths.subtracting(currentPaths).subtracting(pendingPaths)
         for path in toAdd {
-            startWatching(path: path)
+            pendingPaths.insert(path)
+            queue.async { [weak self] in
+                var isDirectory: ObjCBool = false
+                let fd = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                    && isDirectory.boolValue ? open(path, O_EVTONLY) : -1
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        if fd >= 0 { close(fd) }
+                        return
+                    }
+                    self.pendingPaths.remove(path)
+                    guard fd >= 0 else { return }
+                    guard self.requestedPaths.contains(path) else {
+                        close(fd)
+                        return
+                    }
+                    self.startWatching(path: path, fd: fd)
+                }
+            }
         }
     }
 
-    private func startWatching(path: String) {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            return
-        }
-
-        let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
+    private func startWatching(path: String, fd: Int32) {
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .delete, .rename, .attrib, .extend],
@@ -88,6 +131,7 @@ final class LibraryDirectoryWatcher {
     }
 
     func stopAll() {
+        requestedPaths.removeAll()
         for (_, item) in watchedDescriptors {
             item.source.cancel()
         }
@@ -152,15 +196,15 @@ private struct FolderProbe: Sendable {
 private struct FilePruneResult: Sendable {
     let invalidFolderIDs: [UUID]
     let missingVideoPaths: Set<String>
-    let missingIndividualPaths: Set<String>
-    let missingFavoritePaths: Set<String>
-    let missingProgressPaths: Set<String>
+    let availableIndividualPaths: Set<String>
 }
 
 @Observable
 @MainActor
 public final class LibraryManager {
     public static let shared = LibraryManager()
+    private var offlineFolderIDs: Set<UUID> = []
+    private var verificationGeneration = 0
 
     public var folders: [FolderItem] = []
     public var videos: [VideoItem] = []
@@ -231,7 +275,9 @@ public final class LibraryManager {
     private let progressKey = "frames_saved_progress_v1"
     private let favoritesKey = "frames_saved_favorites_v1"
     private let individualVideosKey = "frames_saved_individual_videos_v1"
-    private static let metadataLoadGate = MetadataLoadGate(maxConcurrentLoads: 2)
+    private static let metadataLoadGate = MetadataLoadGate(
+        maxConcurrentLoads: 2, respectsPowerPolicy: !TestEnvironment.isRunningTests
+    )
     private var persistedFavoritePaths: Set<String> = []
     private var persistedIndividualVideoPaths: Set<String> = []
     private var persistedProgress: [String: [String: Double]] = [:]
@@ -242,7 +288,14 @@ public final class LibraryManager {
     private let persistenceQueue = DispatchQueue(label: "app.frames.library.persistence", qos: .utility)
     private var pendingPersistWork: DispatchWorkItem?
 
-    public init() {
+    private let defaults: UserDefaults
+
+    public convenience init() {
+        self.init(defaults: .standard)
+    }
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
         self.viewMode = SettingsManager.shared.defaultViewMode
         self.directoryWatcher = LibraryDirectoryWatcher { [weak self] in
             Task { @MainActor [weak self] in
@@ -507,7 +560,7 @@ public final class LibraryManager {
             videos[i].progress = 0.0
         }
         persistedProgress.removeAll()
-        UserDefaults.standard.removeObject(forKey: progressKey)
+        defaults.removeObject(forKey: progressKey)
         if selectedCategory == .recent {
             selectedCategory = .allVideos
         }
@@ -552,8 +605,12 @@ public final class LibraryManager {
     }
 
     public func addSingleVideoFile(url: URL) {
+        addSingleVideoFile(url: url, availabilityChecked: false)
+    }
+
+    func addSingleVideoFile(url: URL, availabilityChecked: Bool) {
         let cleanURL = url.standardizedFileURL
-        if !TestEnvironment.isRunningTests && !FileManager.default.fileExists(atPath: cleanURL.path) {
+        if !availabilityChecked && !TestEnvironment.isRunningTests && !FileManager.default.fileExists(atPath: cleanURL.path) {
             return
         }
 
@@ -662,8 +719,15 @@ public final class LibraryManager {
         let url = item.url
         let videoId = item.id
 
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             await Self.metadataLoadGate.acquire()
+            let stillInLibrary = await MainActor.run { [weak self] in
+                self?.videos.contains(where: { $0.id == videoId }) == true
+            }
+            guard stillInLibrary, !Task.isCancelled else {
+                await Self.metadataLoadGate.release()
+                return
+            }
             let meta = await Self.extractMetadata(for: url)
             await Self.metadataLoadGate.release()
             guard !Task.isCancelled else { return }
@@ -773,56 +837,33 @@ public final class LibraryManager {
         let progressKey = self.progressKey
 
         pendingPersistWork?.cancel()
-        let work = DispatchWorkItem {
+        let work = DispatchWorkItem { [defaults] in
             if let encoded = try? JSONEncoder().encode(snapshot.folders) {
-                UserDefaults.standard.set(encoded, forKey: foldersKey)
+                defaults.set(encoded, forKey: foldersKey)
             }
-            UserDefaults.standard.set(Array(snapshot.individualPaths), forKey: individualVideosKey)
-            UserDefaults.standard.set(Array(snapshot.favoritePaths), forKey: favoritesKey)
-            UserDefaults.standard.set(snapshot.progress, forKey: progressKey)
+            defaults.set(Array(snapshot.individualPaths), forKey: individualVideosKey)
+            defaults.set(Array(snapshot.favoritePaths), forKey: favoritesKey)
+            defaults.set(snapshot.progress, forKey: progressKey)
         }
         pendingPersistWork = work
         persistenceQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private func loadPersistedState() {
-        persistedFavoritePaths = Set(UserDefaults.standard.stringArray(forKey: favoritesKey) ?? [])
-        persistedIndividualVideoPaths = Set(UserDefaults.standard.stringArray(forKey: individualVideosKey) ?? [])
-        persistedProgress = UserDefaults.standard.dictionary(forKey: progressKey) as? [String: [String: Double]] ?? [:]
+        persistedFavoritePaths = Set(defaults.stringArray(forKey: favoritesKey) ?? [])
+        persistedIndividualVideoPaths = Set(defaults.stringArray(forKey: individualVideosKey) ?? [])
+        persistedProgress = defaults.dictionary(forKey: progressKey) as? [String: [String: Double]] ?? [:]
 
-        // Restore individually added videos, pruning any missing paths
-        var validIndividualPaths = Set<String>()
-        for path in persistedIndividualVideoPaths {
-            let url = URL(fileURLWithPath: path)
-            if FileManager.default.fileExists(atPath: path) {
-                validIndividualPaths.insert(path)
-                if !videos.contains(where: { $0.url == url }) {
-                    let item = restoredItem(VideoItem(url: url))
-                    videos.append(item)
-                    loadMetadataAsync(for: item)
-                }
-            }
-        }
-        persistedIndividualVideoPaths = validIndividualPaths
-
-        if let data = UserDefaults.standard.data(forKey: foldersKey),
+        if let data = defaults.data(forKey: foldersKey),
            let savedFolders = try? JSONDecoder().decode([FolderItem].self, from: data) {
-            var validFolders: [FolderItem] = []
-            for f in savedFolders {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: f.path, isDirectory: &isDir), isDir.boolValue {
-                    validFolders.append(f)
-                    scanFolder(folder: f)
-                }
+            folders = savedFolders.map { folder in
+                var folder = folder
+                folder.videoCount = 0
+                return folder
             }
-            self.folders = validFolders
+            offlineFolderIDs = Set(folders.map(\.id))
         }
-
-        // Restore any videos already known
-        for i in 0..<videos.count {
-            videos[i] = restoredItem(videos[i])
-        }
-
+        verifyAndPruneMissingFiles()
         savePersistedState()
         updateDirectoryWatcher()
     }
@@ -831,91 +872,70 @@ public final class LibraryManager {
     /// Synchronous variant retained for callers that need an immediate answer.
     @discardableResult
     public func verifyAndPruneMissingFiles() -> Bool {
-        applyPruneResult(Self.scanFileState(folders: folders.map { FolderProbe(id: $0.id, path: $0.path) },
-                                        videoPaths: videos.map { $0.url.path },
-                                        individualPaths: Array(persistedIndividualVideoPaths),
-                                        favoritePaths: Array(persistedFavoritePaths),
-                                        progressPaths: Array(persistedProgress.keys)))
+        verificationGeneration += 1
+        return applyPruneResult(Self.scanFileState(
+            folders: folders.map { FolderProbe(id: $0.id, path: $0.path) },
+            videoPaths: videos.map { $0.url.path },
+            individualPaths: persistedIndividualVideoPaths
+        ))
     }
 
-    /// Performs the file-existence sweep off the main actor and applies only the
-    /// resulting diff to the observable model.
     @discardableResult
     func verifyAndPruneMissingFilesAsync() async -> Bool {
+        verificationGeneration += 1
+        let generation = verificationGeneration
         let probes = folders.map { FolderProbe(id: $0.id, path: $0.path) }
         let videoPaths = videos.map { $0.url.path }
-        let individualPaths = Array(persistedIndividualVideoPaths)
-        let favoritePaths = Array(persistedFavoritePaths)
-        let progressPaths = Array(persistedProgress.keys)
+        let individualPaths = persistedIndividualVideoPaths
 
         let result = await Task.detached(priority: .utility) {
-            Self.scanFileState(folders: probes,
-                          videoPaths: videoPaths,
-                          individualPaths: individualPaths,
-                          favoritePaths: favoritePaths,
-                          progressPaths: progressPaths)
+            Self.scanFileState(folders: probes, videoPaths: videoPaths, individualPaths: individualPaths)
         }.value
+        guard generation == verificationGeneration,
+              probes.map(\.id) == folders.map(\.id),
+              videoPaths == videos.map({ $0.url.path }),
+              individualPaths == persistedIndividualVideoPaths else { return false }
         return applyPruneResult(result)
     }
 
-    private nonisolated static func scanFileState(folders: [FolderProbe],
-                               videoPaths: [String],
-                               individualPaths: [String],
-                               favoritePaths: [String],
-                               progressPaths: [String]) -> FilePruneResult {
+    private nonisolated static func scanFileState(
+        folders: [FolderProbe], videoPaths: [String], individualPaths: Set<String>
+    ) -> FilePruneResult {
         let fileManager = FileManager.default
-        var invalidFolderIDs: [UUID] = []
-        for folder in folders {
-            var isDir: ObjCBool = false
-            let exists = fileManager.fileExists(atPath: folder.path, isDirectory: &isDir)
-            if !exists || !isDir.boolValue {
-                invalidFolderIDs.append(folder.id)
-            }
+        let invalidFolderIDs = folders.compactMap { folder -> UUID? in
+            var isDirectory: ObjCBool = false
+            return fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue ? nil : folder.id
         }
-        // Favorites, individual imports and resume history often describe the same file.
-        // Probe each path once so all four indexes see the same filesystem snapshot.
-        let paths = Set(videoPaths).union(individualPaths).union(favoritePaths).union(progressPaths)
-        let missing = Set(paths.filter { !fileManager.fileExists(atPath: $0) })
+        let missing = Set(individualPaths.union(videoPaths).filter { !fileManager.fileExists(atPath: $0) })
         return FilePruneResult(
             invalidFolderIDs: invalidFolderIDs,
             missingVideoPaths: missing.intersection(videoPaths),
-            missingIndividualPaths: missing.intersection(individualPaths),
-            missingFavoritePaths: missing.intersection(favoritePaths),
-            missingProgressPaths: missing.intersection(progressPaths)
+            availableIndividualPaths: individualPaths.subtracting(missing)
         )
     }
 
     @discardableResult
     private func applyPruneResult(_ result: FilePruneResult) -> Bool {
-        var stateChanged = false
+        let previouslyOffline = offlineFolderIDs
+        offlineFolderIDs = Set(result.invalidFolderIDs)
+        let oldVideoCount = videos.count
+        videos.removeAll { result.missingVideoPaths.contains($0.url.path) }
+        var stateChanged = oldVideoCount != videos.count || previouslyOffline != offlineFolderIDs
 
-        for folderId in result.invalidFolderIDs {
-            guard let folder = folders.first(where: { $0.id == folderId }) else { continue }
-            videos.removeAll { isPath($0.url.path, containedIn: folder.path) }
-            folders.removeAll { $0.id == folderId }
-            if selectedCategory == .folder(id: folderId) {
-                selectedCategory = .allVideos
-            }
+        // A failed existence check only changes availability. Durable records
+        // survive a disconnected volume or a temporary permission failure.
+        let visiblePaths = Set(videos.map { $0.url.path })
+        for path in result.availableIndividualPaths.subtracting(visiblePaths).sorted() {
+            let video = restoredItem(VideoItem(url: URL(fileURLWithPath: path)))
+            videos.append(video)
+            loadMetadataAsync(for: video)
             stateChanged = true
         }
 
-        if !result.missingVideoPaths.isEmpty {
-            videos.removeAll { result.missingVideoPaths.contains($0.url.path) }
-            stateChanged = true
-        }
-        if !result.missingIndividualPaths.isEmpty {
-            persistedIndividualVideoPaths.subtract(result.missingIndividualPaths)
-            stateChanged = true
-        }
-        if !result.missingFavoritePaths.isEmpty {
-            persistedFavoritePaths.subtract(result.missingFavoritePaths)
-            stateChanged = true
-        }
-        if !result.missingProgressPaths.isEmpty {
-            for path in result.missingProgressPaths {
-                persistedProgress.removeValue(forKey: path)
-            }
-            stateChanged = true
+        let reconnected = previouslyOffline.subtracting(offlineFolderIDs)
+        for folder in folders where reconnected.contains(folder.id) {
+            scanFolder(folder: folder)
         }
 
         for i in 0..<folders.count {
@@ -951,13 +971,37 @@ public final class LibraryManager {
         directoryWatcher?.updateWatchedPaths(dirsToWatch)
     }
 
+    private var refreshTask: Task<Void, Never>?
+    private var refreshRequested = false
+    private var folderRescanRequested = false
+
+    private func requestLibraryRefresh(rescanFolders: Bool = false) {
+        refreshRequested = true
+        folderRescanRequested = folderRescanRequested || rescanFolders
+        guard refreshTask == nil else { return }
+        refreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, !Task.isCancelled else { return }
+                let rescanFolders = self.folderRescanRequested
+                self.refreshRequested = false
+                self.folderRescanRequested = false
+                _ = await self.verifyAndPruneMissingFilesAsync()
+                if rescanFolders {
+                    for folder in self.folders where !self.offlineFolderIDs.contains(folder.id) {
+                        self.scanFolder(folder: folder)
+                    }
+                }
+                if !self.refreshRequested {
+                    self.refreshTask = nil
+                    return
+                }
+            }
+        }
+    }
+
     private func handleFileSystemEvent() {
-        Task { @MainActor [weak self] in
-            _ = await self?.verifyAndPruneMissingFilesAsync()
-        }
-        for folder in folders {
-            scanFolder(folder: folder)
-        }
+        requestLibraryRefresh(rescanFolders: true)
     }
 
     private func setupLifecycleObservers() {
@@ -970,7 +1014,7 @@ public final class LibraryManager {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                _ = await self?.verifyAndPruneMissingFilesAsync()
+                self?.requestLibraryRefresh()
             }
         }
         let keyObs = center.addObserver(
@@ -979,10 +1023,21 @@ public final class LibraryManager {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                _ = await self?.verifyAndPruneMissingFilesAsync()
+                self?.requestLibraryRefresh()
             }
         }
-        notificationObservers = [activeObs, keyObs]
+        // Foundation requires an initial thermal-state read before observation.
+        let process = ProcessInfo.processInfo
+        _ = process.thermalState
+        let powerObservers = [
+            ProcessInfo.thermalStateDidChangeNotification,
+            .NSProcessInfoPowerStateDidChange
+        ].map { name in
+            center.addObserver(forName: name, object: nil, queue: nil) { _ in
+                Task { await Self.metadataLoadGate.powerConditionsChanged() }
+            }
+        }
+        notificationObservers = [activeObs, keyObs] + powerObservers
     }
 
     private func setupPeriodicSync() {

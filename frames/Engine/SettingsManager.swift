@@ -38,9 +38,9 @@ public enum VideoPresentationEngine: String, CaseIterable, Identifiable, Sendabl
 
     public var displayName: String {
         switch self {
-        case .auto: return "Auto (Direct Hardware Scanout / Metal Adaptive)"
-        case .directHardwareScanout: return "Direct Hardware Scanout (0% GPU DCP)"
-        case .metalShaders: return "Metal 3 Shaders (CAMetalLayer FP16)"
+        case .auto: return "Automatic"
+        case .directHardwareScanout: return "System Video Layer"
+        case .metalShaders: return "Metal Shaders"
         }
     }
 

@@ -26,6 +26,9 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     
     public let outputFormat: AVAudioFormat
     private var isPlaying = false
+    private var playbackRequested = false
+    private var playbackGeneration = 0
+    private let outputQueue = DispatchQueue(label: "frames.audio.output", qos: .userInitiated)
     private let lock = NSLock()
     // Completion handlers must not take `lock`: playerNode.stop() drains them while `lock` is held.
     private let counterLock = NSLock()
@@ -38,36 +41,48 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     private var hasScheduledFirstBuffer = false
     private var minimumSeekPTS: Double = 0.0
     private var scheduledBufferCount: Int = 0
+    private var outputFailed = false
     private var lastScheduledPTS: Double = 0.0
     private var cachedMasterTime: Double = -1
     private var cachedMasterTimeDate: CFAbsoluteTime = 0
     
     // MARK: - Lifecycle
     
-    public init?(track: DemuxedTrack, initialRate: Float = 1.0) {
-        guard track.isAudio else { return nil }
+    public convenience init?(track: DemuxedTrack, initialRate: Float = 1.0) {
+        guard track.isAudio, let decoder = NativeAudioDecoder(track: track) else { return nil }
+        self.init(track: track, outputFormat: decoder.outputFormat, decoder: decoder, initialRate: initialRate)
+    }
+
+    /// Opens a PCM sink for a track whose packets are decoded by the caller.
+    public convenience init?(track: DemuxedTrack, outputFormat: AVAudioFormat, initialRate: Float = 1.0) {
+        self.init(track: track, outputFormat: outputFormat, decoder: nil, initialRate: initialRate)
+    }
+
+    private init?(track: DemuxedTrack, outputFormat: AVAudioFormat,
+                  decoder: NativeAudioDecoder?, initialRate: Float) {
+        guard track.isAudio, outputFormat.sampleRate.isFinite,
+              outputFormat.sampleRate > 0, outputFormat.channelCount > 0,
+              outputFormat.commonFormat != .otherFormat else { return nil }
         self.track = track
-        self.sampleRate = track.sampleRate > 0 ? track.sampleRate : 48000.0
-        self.channels = track.channels > 0 ? track.channels : 2
+        self.outputFormat = outputFormat
+        self.sampleRate = outputFormat.sampleRate
+        self.channels = Int(outputFormat.channelCount)
+        self.decoder = decoder
         self.playbackRate = max(0.25, min(initialRate, 4.0))
-        
-        guard let dec = NativeAudioDecoder(track: track) else {
-            return nil
-        }
-        self.decoder = dec
-        self.outputFormat = dec.outputFormat
-        
+
         do {
             try setupAudioEngine()
         } catch {
             return nil
         }
     }
-    
+
     deinit {
-        stop()
+        // The last owner can release the bridge on outputQueue itself.
+        playerNode.stop()
+        audioEngine.stop()
     }
-    
+
     private func setupAudioEngine() throws {
         audioEngine.attach(playerNode)
         audioEngine.attach(timePitchNode)
@@ -81,7 +96,6 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         audioEngine.mainMixerNode.outputVolume = 1.0
         
         audioEngine.prepare()
-        try audioEngine.start()
     }
     
     // MARK: - Packet Processing & Decoding
@@ -108,44 +122,101 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     public func play() {
         lock.lock()
         defer { lock.unlock() }
-        
-        guard !isPlaying else { return }
-        if !audioEngine.isRunning {
-            try? audioEngine.start()
+
+        guard !playbackRequested else { return }
+        playbackRequested = true
+        outputFailed = false
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
+        outputQueue.async { [weak self] in
+            self?.startOutput(for: generation)
         }
-        startPlayerNode()
     }
-    
+
+    private func startOutput(for generation: Int) {
+        lock.lock()
+        let isCurrent = playbackRequested && playbackGeneration == generation
+        lock.unlock()
+        guard isCurrent else { return }
+
+        let wasRunning = audioEngine.isRunning
+        do {
+            if !wasRunning { try audioEngine.start() }
+        } catch {
+            lock.lock()
+            if playbackGeneration == generation {
+                playbackRequested = false
+                outputFailed = true
+            }
+            lock.unlock()
+            return
+        }
+
+        lock.lock()
+        if playbackRequested && playbackGeneration == generation {
+            startPlayerNode()
+            if !isPlaying {
+                playbackRequested = false
+                outputFailed = true
+            }
+            lock.unlock()
+        } else {
+            // A pause/stop may have arrived while the device was starting.
+            lock.unlock()
+            if !wasRunning { audioEngine.pause() }
+        }
+    }
+
     public func pause() {
         lock.lock()
         defer { lock.unlock() }
-        
-        guard isPlaying else { return }
-        playerNode.pause()
-        isPlaying = false
-        anchorPts = lastReportedTime
-        hasAnchored = false
+
+        playbackRequested = false
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
+        if isPlaying {
+            playerNode.pause()
+            isPlaying = false
+            anchorPts = lastReportedTime
+            hasAnchored = false
+            cachedMasterTimeDate = 0
+        }
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldPause = self.playbackGeneration == generation
+            self.lock.unlock()
+            if shouldPause { self.audioEngine.pause() }
+        }
     }
-    
+
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
-        
-        playerNode.stop()
-        audioEngine.stop()
+        playbackRequested = false
+        playbackGeneration &+= 1
         isPlaying = false
-        anchorPts = 0
-        anchorSampleTime = 0
-        lastReportedTime = 0
-        hasAnchored = false
-        hasScheduledFirstBuffer = false
-        minimumSeekPTS = 0
-        lastScheduledPTS = 0
-        counterLock.lock()
-        scheduledBufferCount = 0
-        counterLock.unlock()
+        // Enqueue before unlocking so a concurrent play queues behind the stop.
+        let stopWork = DispatchWorkItem { [self] in
+            lock.lock()
+            defer { lock.unlock() }
+            playerNode.stop()
+            audioEngine.stop()
+            anchorPts = 0
+            anchorSampleTime = 0
+            lastReportedTime = 0
+            hasAnchored = false
+            hasScheduledFirstBuffer = false
+            minimumSeekPTS = 0
+            lastScheduledPTS = 0
+            cachedMasterTimeDate = 0
+            counterLock.lock()
+            scheduledBufferCount = 0
+            counterLock.unlock()
+        }
+        outputQueue.async(execute: stopWork)
+        lock.unlock()
     }
-    
+
     public func setVolume(_ volume: Float) {
         playerNode.volume = max(0.0, min(volume, 1.0))
     }
@@ -187,6 +258,10 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         
+        resetPlayerLocked(to: pts)
+    }
+
+    private func resetPlayerLocked(to pts: Double) {
         playerNode.stop()
         decoder?.reset()
         timePitchNode.reset()
@@ -204,6 +279,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         hasAnchored = false
         hasScheduledFirstBuffer = false
         minimumSeekPTS = max(0.0, pts - 0.035)
+        cachedMasterTimeDate = 0
         
         if isPlaying {
             startPlayerNode()
@@ -212,9 +288,11 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     
     // MARK: - Buffer Scheduling
     
-    /// Schedules an uncompressed PCM buffer directly to the CoreAudio hardware queue.
-    public func scheduleBuffer(_ pcmBuffer: AVAudioPCMBuffer, pts: Double) {
+    /// Uses the negotiated PCM format (including channel layout) and first-sample PTS.
+    public func scheduleBuffer(_ pcmBuffer: AVAudioPCMBuffer, pts: Double, discontinuity: Bool = false) {
+        guard pts.isFinite, pcmBuffer.frameLength > 0, pcmBuffer.format == outputFormat else { return }
         lock.lock()
+        if discontinuity { resetPlayerLocked(to: pts) }
         // Guard against pre-seek audio packets from earlier in the cluster
         if pts < minimumSeekPTS {
             lock.unlock()
@@ -233,13 +311,23 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         lastScheduledPTS = max(lastScheduledPTS, pts + bufDur)
 
         // Keep scheduling serialized with stop()/seek() and track in-flight buffers
-        playerNode.scheduleBuffer(pcmBuffer) { [weak self] in
+        playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self = self else { return }
             self.counterLock.lock()
             self.scheduledBufferCount = max(0, self.scheduledBufferCount - 1)
             self.counterLock.unlock()
         }
         lock.unlock()
+    }
+
+    func hasPendingPlayback(at mediaTime: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        // Some devices never report the final played-back completion after
+        // underrun. Give the output a grace period past its scheduled tail.
+        return !outputFailed && scheduledBufferCount > 0 && mediaTime < lastScheduledPTS + 1
     }
 
     /// Throttling predicate to prevent runaway audio decoding and excessive memory footprint.
@@ -275,14 +363,14 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = ProcessInfo.processInfo.systemUptime
         if now - cachedMasterTimeDate < 0.008 {
             return cachedMasterTime
         }
 
         guard isPlaying else {
             cachedMasterTime = lastReportedTime
-            cachedMasterTimeDate = CFAbsoluteTimeGetCurrent()
+            cachedMasterTimeDate = now
             return lastReportedTime
         }
         
@@ -292,14 +380,14 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
             let current = calculateMasterTimeLocked(playerTime: playerTime)
             lastReportedTime = current
             cachedMasterTime = current
-            cachedMasterTimeDate = CFAbsoluteTimeGetCurrent()
+            cachedMasterTimeDate = now
             return current
         }
         
         // No render clock yet (device switch / unsupported stream). Report invalid
         // so the pipeline falls back to wall-clock timing instead of freezing.
         cachedMasterTime = -1
-        cachedMasterTimeDate = CFAbsoluteTimeGetCurrent()
+        cachedMasterTimeDate = now
         return -1
     }
 }
