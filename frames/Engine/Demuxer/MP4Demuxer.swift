@@ -169,18 +169,98 @@ public struct MP4Sample: Sendable {
     public let isKeyframe: Bool
 }
 
+/// Fixed-size PCM stores one entry per chunk instead of one per audio frame.
+nonisolated private struct MP4SampleIndex: RandomAccessCollection {
+    struct PCMChunk {
+        let firstSample: Int
+        let offset: UInt64
+    }
+
+    let expanded: [MP4Sample]
+    let chunks: [PCMChunk]
+    let sampleSize: UInt32
+    let sampleDuration: UInt32
+    let timescale: Double
+    let count: Int
+
+    init(expanded: [MP4Sample]) {
+        self.expanded = expanded
+        chunks = []
+        sampleSize = 0
+        sampleDuration = 0
+        timescale = 1
+        count = expanded.count
+    }
+
+    init(chunks: [PCMChunk], count: Int, sampleSize: UInt32, duration: UInt32, timescale: UInt32) {
+        expanded = []
+        self.chunks = chunks
+        self.count = count
+        self.sampleSize = sampleSize
+        sampleDuration = duration
+        self.timescale = Double(timescale)
+    }
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { count }
+
+    private func chunkIndex(for sample: Int) -> Int {
+        var low = 0
+        var high = chunks.count
+        while low + 1 < high {
+            let mid = low + (high - low) / 2
+            if chunks[mid].firstSample <= sample { low = mid } else { high = mid }
+        }
+        return low
+    }
+
+    func contiguousPCMCount(from sample: Int, limit: Int, before offset: UInt64) -> Int? {
+        guard !chunks.isEmpty else { return nil }
+        let bytesPerSample = UInt64(sampleSize)
+        var index = chunkIndex(for: sample)
+        var position = sample
+        var bytePosition = chunks[index].offset + UInt64(sample - chunks[index].firstSample) * bytesPerSample
+        while position - sample < limit {
+            let chunkEnd = index + 1 < chunks.count ? chunks[index + 1].firstSample : count
+            let byOffset = bytePosition < offset ? 1 + (offset - bytePosition - 1) / bytesPerSample : 0
+            let available = Swift.min(limit - (position - sample), chunkEnd - position)
+            let take = Int(Swift.min(UInt64(available), byOffset))
+            position += take
+            if position < chunkEnd || index + 1 == chunks.count { break }
+            let nextBytePosition = bytePosition + UInt64(take) * bytesPerSample
+            index += 1
+            guard chunks[index].offset == nextBytePosition else { break }
+            bytePosition = nextBytePosition
+        }
+        // The current sample already won interleaving selection, including ties.
+        return Swift.max(1, position - sample)
+    }
+
+    subscript(index: Int) -> MP4Sample {
+        if chunks.isEmpty { return expanded[index] }
+        let chunk = chunks[chunkIndex(for: index)]
+        let offset = chunk.offset + UInt64(index - chunk.firstSample) * UInt64(sampleSize)
+        let timestamp = Int64(index) * Int64(sampleDuration)
+        let seconds = Double(timestamp) / timescale
+        return MP4Sample(sampleIndex: index, fileOffset: offset, size: sampleSize,
+                         dts: timestamp, pts: timestamp, duration: sampleDuration,
+                         ptsSeconds: seconds, dtsSeconds: seconds,
+                         durationSeconds: Double(sampleDuration) / timescale, isKeyframe: true)
+    }
+}
+
 // MARK: - Internal Track Playback State
 
 nonisolated private final class MP4TrackPlaybackState: @unchecked Sendable {
     let track: DemuxedTrack
     let timescale: UInt32
-    let samples: [MP4Sample]
+    let samples: MP4SampleIndex
     let keyframeIndices: [Int] // 0-based indices of sync samples
     let canCoalescePCM: Bool
-    private static let packedPCMCodecs: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "FL64", "LPCM", "RAW "]
+    static let packedPCMCodecs: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "FL64", "LPCM", "RAW "]
     var cursor: Int = 0
 
-    init(track: DemuxedTrack, timescale: UInt32, samples: [MP4Sample], keyframeIndices: [Int],
+    init(track: DemuxedTrack, timescale: UInt32, samples: MP4SampleIndex, keyframeIndices: [Int],
          hasSingleSampleDescription: Bool) {
         self.track = track
         self.timescale = timescale
@@ -214,6 +294,9 @@ nonisolated private final class MP4TrackPlaybackState: @unchecked Sendable {
               Int(start.size) == bytesPerFrame * Int(audioFrames.rounded()) else { return 1 }
 
         let limit = min(1024, Int(0.02 / start.durationSeconds))
+        if let count = samples.contiguousPCMCount(from: cursor, limit: limit, before: competingOffset) {
+            return count
+        }
         var count = 1
         var previous = start
         while count < limit && cursor + count < samples.count {
@@ -408,7 +491,16 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
     public func keyframeIndices(for trackNumber: UInt64) -> [Int] {
         ioLock.lock()
         defer { ioLock.unlock() }
-        return trackPlaybackStates[trackNumber]?.keyframeIndices ?? []
+        guard let state = trackPlaybackStates[trackNumber] else { return [] }
+        guard !state.samples.chunks.isEmpty else { return state.keyframeIndices }
+        return Array(0..<min(state.samples.count, Self.maxExpandedSamples))
+    }
+
+    func storedSampleIndexCount(for trackNumber: UInt64) -> Int {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        guard let index = trackPlaybackStates[trackNumber]?.samples else { return 0 }
+        return index.expanded.count + index.chunks.count
     }
 
     // MARK: - Initializers
@@ -699,7 +791,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         let syncSamples = parseStss(box: stblChildren.first(where: { $0.type == .stss }))
 
         // 10. Sample Size Box (stsz)
-        let (uniformSize, sampleSizes) = parseStsz(box: stblChildren.first(where: { $0.type == .stsz }))
+        let (uniformSize, sampleSizes, declaredSampleCount) = parseStsz(box: stblChildren.first(where: { $0.type == .stsz }))
 
         // 11. Sample-to-Chunk Box (stsc)
         let stscEntries = parseStsc(box: stblChildren.first(where: { $0.type == .stsc }))
@@ -708,29 +800,36 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         let chunkOffsets = parseChunkOffsets(stco: stblChildren.first(where: { $0.type == .stco }),
                                              co64: stblChildren.first(where: { $0.type == .co64 }))
 
-        // 13. Build complete sample index
-        let totalSamples = sampleSizes.count
-        guard totalSamples > 0 || !chunkOffsets.isEmpty else {
-            return nil
+        let singleDescription = stsdBox.payload.count >= 8
+            && stsdBox.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian } == 1
+            && stscEntries.allSatisfy { $0.descIndex == 1 }
+        let samples: MP4SampleIndex
+        let keyframeIndices: [Int]
+        if trackType == .audio, singleDescription,
+           MP4TrackPlaybackState.packedPCMCodecs.contains(sampleDescription.codecID.uppercased()),
+           cttsEntries.isEmpty, syncSamples == nil, sttsEntries.count == 1,
+           let timing = sttsEntries.first, Int(timing.count) == declaredSampleCount,
+           let compact = compactPCMIndex(count: declaredSampleCount, size: uniformSize,
+                                         duration: timing.delta, timescale: mediaTimescale,
+                                         stscEntries: stscEntries, chunkOffsets: chunkOffsets) {
+            samples = compact
+            keyframeIndices = []
+        } else {
+            let expanded = buildSampleIndex(
+                totalSamples: min(declaredSampleCount, Self.maxExpandedSamples),
+                uniformSize: uniformSize,
+                sampleSizes: sampleSizes,
+                stscEntries: stscEntries,
+                chunkOffsets: chunkOffsets,
+                sttsEntries: sttsEntries,
+                cttsEntries: cttsEntries,
+                syncSamples: syncSamples,
+                timescale: mediaTimescale
+            )
+            samples = MP4SampleIndex(expanded: expanded)
+            keyframeIndices = expanded.filter { $0.isKeyframe }.map { $0.sampleIndex }
         }
-
-        let samples = buildSampleIndex(
-            totalSamples: totalSamples,
-            uniformSize: uniformSize,
-            sampleSizes: sampleSizes,
-            stscEntries: stscEntries,
-            chunkOffsets: chunkOffsets,
-            sttsEntries: sttsEntries,
-            cttsEntries: cttsEntries,
-            syncSamples: syncSamples,
-            timescale: mediaTimescale
-        )
-
-        guard !samples.isEmpty else {
-            return nil
-        }
-
-        let keyframeIndices = samples.filter { $0.isKeyframe }.map { $0.sampleIndex }
+        guard !samples.isEmpty else { return nil }
 
         // Compute default duration in nanoseconds
         let defaultDurationNs: UInt64? = {
@@ -771,9 +870,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             timescale: mediaTimescale,
             samples: samples,
             keyframeIndices: keyframeIndices,
-            hasSingleSampleDescription: stsdBox.payload.count >= 8
-                && stsdBox.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian } == 1
-                && stscEntries.allSatisfy { $0.descIndex == 1 }
+            hasSingleSampleDescription: singleDescription
         )
     }
 
@@ -1009,22 +1106,20 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         return set
     }
 
-    private func parseStsz(box: (type: FourCC, payload: Data)?) -> (uniformSize: UInt32, sizes: [UInt32]) {
-        guard let box = box, box.payload.count >= 12 else { return (0, []) }
+    private static let maxExpandedSamples = 16 * 1024 * 1024
+
+    private func parseStsz(box: (type: FourCC, payload: Data)?) -> (uniformSize: UInt32, sizes: [UInt32], count: Int) {
+        guard let box = box, box.payload.count >= 12 else { return (0, [], 0) }
         let uniform = box.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian }
         let rawCount = UInt64(box.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).bigEndian })
         // A 32-bit sample count cannot be trusted for allocation; bound it by
         // the box payload, file size and a fixed memory ceiling.
-        let maxSamples: UInt64 = 16 * 1024 * 1024
-
         if uniform > 0 {
-            let maxByFile = fileSize / UInt64(uniform)
-            let capped = min(rawCount, maxByFile, maxSamples)
-            return capped > 0 ? (uniform, Array(repeating: uniform, count: Int(capped))) : (uniform, [])
+            return (uniform, [], Int(min(rawCount, fileSize / UInt64(uniform))))
         }
 
-        let maxByPayload = UInt64(max(0, (box.payload.count - 12) / 4))
-        let count = Int(min(rawCount, maxByPayload, maxSamples))
+        let maxByPayload = UInt64((box.payload.count - 12) / 4)
+        let count = Int(min(rawCount, maxByPayload, UInt64(Self.maxExpandedSamples)))
         var sizes: [UInt32] = []
         sizes.reserveCapacity(min(count, 131072))
         var offset = 12
@@ -1034,7 +1129,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             sizes.append(sz)
             offset += 4
         }
-        return (0, sizes)
+        return (0, sizes, sizes.count)
     }
 
     private func parseStsc(box: (type: FourCC, payload: Data)?) -> [(firstChunk: UInt32, samplesPerChunk: UInt32, descIndex: UInt32)] {
@@ -1089,6 +1184,31 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
 
     // MARK: - Sample Index Assembly
 
+    private func compactPCMIndex(
+        count: Int, size: UInt32, duration: UInt32, timescale: UInt32,
+        stscEntries: [(firstChunk: UInt32, samplesPerChunk: UInt32, descIndex: UInt32)],
+        chunkOffsets: [UInt64]
+    ) -> MP4SampleIndex? {
+        guard count > 0, size > 0, duration > 0, timescale > 0,
+              Int64(count) <= Int64.max / Int64(duration), stscEntries.first?.firstChunk == 1 else { return nil }
+        var chunks: [MP4SampleIndex.PCMChunk] = []
+        var sample = 0
+        var mapping = 0
+        for (index, offset) in chunkOffsets.enumerated() {
+            while mapping + 1 < stscEntries.count && stscEntries[mapping + 1].firstChunk <= index + 1 {
+                mapping += 1
+            }
+            let chunkCount = min(count - sample, Int(stscEntries[mapping].samplesPerChunk))
+            guard chunkCount > 0, offset <= fileSize,
+                  UInt64(chunkCount) <= (fileSize - offset) / UInt64(size) else { return nil }
+            chunks.append(.init(firstSample: sample, offset: offset))
+            sample += chunkCount
+            if sample == count { break }
+        }
+        guard sample == count else { return nil }
+        return MP4SampleIndex(chunks: chunks, count: count, sampleSize: size, duration: duration, timescale: timescale)
+    }
+
     private func buildSampleIndex(
         totalSamples: Int,
         uniformSize: UInt32,
@@ -1121,7 +1241,9 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
                 guard sampleIdx < totalSamples else { break }
                 sampleOffsets.append(currentChunkOffset)
                 let sSize = sampleIdx < sampleSizes.count ? sampleSizes[sampleIdx] : uniformSize
-                currentChunkOffset += UInt64(sSize)
+                let (nextOffset, overflow) = currentChunkOffset.addingReportingOverflow(UInt64(sSize))
+                guard !overflow else { return [] }
+                currentChunkOffset = nextOffset
                 sampleIdx += 1
             }
             if sampleIdx >= totalSamples { break }

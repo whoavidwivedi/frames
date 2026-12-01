@@ -23,7 +23,7 @@ public enum UpdateSignaturePolicy: Sendable, Equatable {
 @MainActor
 @Observable
 public final class UpdateManager: NSObject {
-    public static let shared = UpdateManager()
+    public static let shared = UpdateManager(downloadConfiguration: nil)
 
     // MARK: - Configuration
     public let repositoryOwner = "whoavidwivedi"
@@ -109,7 +109,10 @@ public final class UpdateManager: NSObject {
 
     // MARK: - Initialization
 
-    private override init() {
+    private let downloadConfiguration: URLSessionConfiguration?
+
+    init(downloadConfiguration: URLSessionConfiguration?) {
+        self.downloadConfiguration = downloadConfiguration
         super.init()
     }
 
@@ -390,7 +393,14 @@ public final class UpdateManager: NSObject {
                         self.status = .downloading(progress: progress, bytesWritten: written, totalBytes: total)
                     }
                 }
-                let (downloadedArchiveURL, response) = try await URLSession.shared.download(from: assetDownloadURL, delegate: downloader)
+                let configuration = self.downloadConfiguration ?? .ephemeral
+                configuration.timeoutIntervalForRequest = 30
+                configuration.timeoutIntervalForResource = 300
+                let session = URLSession(configuration: configuration)
+                defer { session.finishTasksAndInvalidate() }
+                let (downloadedArchiveURL, response) = try await session.download(
+                    from: assetDownloadURL, delegate: downloader
+                )
                 defer { try? FileManager.default.removeItem(at: downloadedArchiveURL) }
                 try Task.checkCancellation()
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
@@ -469,7 +479,11 @@ public final class UpdateManager: NSObject {
                 NSApp.terminate(nil)
             } catch {
                 guard !Task.isCancelled, downloadID == id else { return }
-                self.status = .error(message: error.localizedDescription)
+                if (error as? URLError)?.code == .timedOut {
+                    self.status = .error(message: "The update download timed out. Please try again.")
+                } else {
+                    self.status = .error(message: error.localizedDescription)
+                }
             }
         }
     }

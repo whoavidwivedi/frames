@@ -1350,12 +1350,17 @@ public final class PlaybackPipeline: ObservableObject {
         return nil
     }
 
+    static let presentationSeekNotification = Notification.Name("frames.nativePresentationSeek")
+
     /// Seeks to target timestamp with artifact-free GOP preroll decoding and scrub cache lookup.
     public func seek(to time: Double, isScrubbing: Bool = false) {
         cancelFrameStep()
         needsSeekAfterFrameStep = false
         guard let demuxer = demuxer else { return }
         
+        if !isScrubbing || !isScrubbingActive {
+            NotificationCenter.default.post(name: Self.presentationSeekNotification, object: self)
+        }
         let gen = seekToken.next()
         self.isDemuxerEOF = false
         
@@ -1549,18 +1554,23 @@ public final class PlaybackPipeline: ObservableObject {
                 guard foundKeyframe, !Task.isCancelled else { continue }
                 dec.waitForFrames()
                 
-                // Deliver keyframe to Metal 3 canvas immediately (120fps direct presentation)
-                if let matched = cache.getFrame(forTargetPTS: keyframePTS, tolerance: 1.0) ?? cache.nearestFrame(to: targetPTS) {
-                    renderer?.updateFrame(matched.buffer)
+                // A new drag position or exact seek may arrive while the decoder drains.
+                // Validate and publish on the same actor that accepts those requests.
+                let shouldRefine = await MainActor.run { [weak self, keyframePTS] in
+                    guard let self, self.isScrubbingActive, self.scrubGeneration == generation,
+                          self.pendingScrubTarget == nil else { return false }
+                    if let matched = cache.getFrame(forTargetPTS: keyframePTS, tolerance: 1.0)
+                        ?? cache.nearestFrame(to: targetPTS) {
+                        renderer?.updateFrame(matched.buffer)
+                    }
+                    return targetPTS > keyframePTS + 0.04
                 }
-                
-                // If cursor paused briefly on this position, progressively refine up to targetPTS (max 12 frames)
-                let hasNewTarget = await MainActor.run { [weak self] in (self?.pendingScrubTarget != nil) || !(self?.isScrubbingActive ?? false) }
-                if !hasNewTarget && targetPTS > keyframePTS + 0.04 {
+                if shouldRefine {
                     var refinedPackets = 0
                     while refinedPackets < 15 && !Task.isCancelled {
                         let hasInterrupted = await MainActor.run { [weak self] in
-                            (self?.pendingScrubTarget != nil) || !(self?.isScrubbingActive ?? false)
+                            guard let self else { return true }
+                            return !self.isScrubbingActive || self.scrubGeneration != generation || self.pendingScrubTarget != nil
                         }
                         if hasInterrupted { break }
                         let reachedEnd: Bool = autoreleasepool {
@@ -1575,8 +1585,11 @@ public final class PlaybackPipeline: ObservableObject {
                         if reachedEnd { break }
                     }
                     dec.waitForFrames()
-                    if let exactMatched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
-                        renderer?.updateFrame(exactMatched.buffer)
+                    await MainActor.run { [weak self] in
+                        guard let self, self.isScrubbingActive, self.scrubGeneration == generation,
+                              self.pendingScrubTarget == nil,
+                              let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) else { return }
+                        renderer?.updateFrame(matched.buffer)
                     }
                 }
                 
@@ -1645,6 +1658,10 @@ public final class PlaybackPipeline: ObservableObject {
                 self.onTimeUpdate?(time)
             }
         }
+    }
+
+    func presentationDelay(forPTS pts: Double) -> Double {
+        max(0, (pts - currentPlaybackTime()) / Double(playbackRate))
     }
 
     private func resetClockTracker() {
@@ -1794,16 +1811,20 @@ public final class PlaybackPipeline: ObservableObject {
                 guard isCurrentGen() else { return }
                 decoder?.waitForFrames()
                 
-                // Select frame closest to targetPTS from scrub cache or frameQueue
-                if let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
-                    renderer?.updateFrame(matched.buffer)
-                } else if let candidate = q.frameClosest(to: targetPTS) {
-                    cache.insert(buffer: candidate.buffer, pts: candidate.pts)
-                    renderer?.updateFrame(candidate.buffer)
-                } else if let nearest = cache.nearestFrame(to: targetPTS) {
-                    renderer?.updateFrame(nearest.buffer)
-                } else if let first = q.firstFrame() {
-                    renderer?.updateFrame(first)
+                Task { @MainActor in
+                    // Decoder wait can overlap a later seek. Commit both cache and
+                    // renderer updates on the same actor that changes the generation.
+                    guard token.isCurrent(generation), !controller.isCancelled else { return }
+                    if let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
+                        renderer?.updateFrame(matched.buffer)
+                    } else if let candidate = q.frameClosest(to: targetPTS) {
+                        cache.insert(buffer: candidate.buffer, pts: candidate.pts)
+                        renderer?.updateFrame(candidate.buffer)
+                    } else if let nearest = cache.nearestFrame(to: targetPTS) {
+                        renderer?.updateFrame(nearest.buffer)
+                    } else if let first = q.firstFrame() {
+                        renderer?.updateFrame(first)
+                    }
                 }
                 return
             }
@@ -1813,6 +1834,22 @@ public final class PlaybackPipeline: ObservableObject {
             let maxTransientRetries = isNetworkSource ? 10 : 3
             let transientRetryDelayMs = isNetworkSource ? 100 : 25
             var eofDrainCompleted = false
+
+            // Queue occupancy reflects completed frames only. Limit outstanding
+            // asynchronous submissions so a fast reader cannot outrun that budget.
+            var submissionsSinceDrain = 0
+            func submitVideo(_ packet: DemuxedPacket, to decoder: VideoToolboxDecoder) {
+                withGate {
+                    guard isCurrentGen() else { return }
+                    if decoder.decode(packet: packet) {
+                        submissionsSinceDrain += 1
+                        if submissionsSinceDrain == 8 {
+                            decoder.waitForFrames()
+                            submissionsSinceDrain = 0
+                        }
+                    }
+                }
+            }
 
             while isCurrentGen() {
                 let videoBuffered = q.isAtFeederLimit
@@ -1834,7 +1871,7 @@ public final class PlaybackPipeline: ObservableObject {
                     // If video has drained below maxCount, decode the next packet from packetBuffer
                     if !videoBuffered, let deferredPacket = packetBuffer.dequeue() {
                         if let dec = decoder {
-                            withGate { _ = dec.decode(packet: deferredPacket) }
+                            submitVideo(deferredPacket, to: dec)
                         }
                         return
                     }
@@ -1862,7 +1899,7 @@ public final class PlaybackPipeline: ObservableObject {
                             if videoBuffered {
                                 packetBuffer.enqueue(packet)
                             } else {
-                                withGate { _ = dec.decode(packet: packet) }
+                                submitVideo(packet, to: dec)
                             }
                         } else if let a = activeAudio, packet.trackNumber == activeAudioNum {
                             a.process(packet: packet)

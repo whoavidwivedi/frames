@@ -34,6 +34,9 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+if [[ "${FRAMES_TEST_FAIL_CHECKSUM_DOWNLOAD:-}" == 1 && "$input" == */SHA256SUMS.txt ]]; then
+    exit 28
+fi
 cp "$input" "$output"
 CURL
 cat > "$root/bin/mv" <<'MV'
@@ -58,6 +61,14 @@ scripts/migrate.command --dry-run
 args=(--allow-adhoc --reinstall "--applications-dir=$root/Applications")
 scripts/install.sh "${args[@]}"
 installed="$root/Applications/Frames.app"
+codesign --verify --deep --strict "$installed"
+
+# A stalled manifest fetch must fail before touching the installed bundle.
+if FRAMES_TEST_FAIL_CHECKSUM_DOWNLOAD=1 scripts/install.sh "${args[@]}" > "$root/timeout.log" 2>&1; then
+    echo "Installer accepted a missing checksum download." >&2
+    exit 1
+fi
+grep -q "Could not download SHA256SUMS.txt" "$root/timeout.log"
 codesign --verify --deep --strict "$installed"
 
 # Re-running without --reinstall reports the current installation instead of

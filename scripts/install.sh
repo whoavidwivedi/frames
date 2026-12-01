@@ -103,13 +103,16 @@ quit_frames_if_running() {
 }
 repo=whoavidwivedi/frames
 api="https://api.github.com/repos/$repo/releases"
-curl_flags=(-fLsS --retry 2 --proto '=https' --proto-redir '=https')
+curl_flags=(-fLsS --connect-timeout 15 --retry 2 --proto '=https' --proto-redir '=https')
+metadata_limits=(--max-time 45 --retry-max-time 90)
 headers=(-H 'Accept: application/vnd.github+json')
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then headers+=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
 if [[ "$channel" == stable ]]; then
-    curl "${curl_flags[@]}" "${headers[@]}" "$api/latest" -o "$scratch/release.json"
+    curl "${curl_flags[@]}" "${metadata_limits[@]}" "${headers[@]}" "$api/latest" -o "$scratch/release.json" \
+        || fail "Could not fetch the latest stable release from GitHub."
 else
-    curl "${curl_flags[@]}" "${headers[@]}" "$api?per_page=15" -o "$scratch/releases.json"
+    curl "${curl_flags[@]}" "${metadata_limits[@]}" "${headers[@]}" "$api?per_page=15" -o "$scratch/releases.json" \
+        || fail "Could not fetch releases from GitHub."
     /usr/bin/jq -e 'map(select(.draft != true)) | (map(select(.prerelease))[0] // .[0])' \
         "$scratch/releases.json" > "$scratch/release.json"
 fi
@@ -144,7 +147,12 @@ for name in "$archive" SHA256SUMS.txt; do
     /usr/bin/jq -e --arg name "$name" --arg url "$url" \
         'any(.assets[]; .name == $name and .browser_download_url == $url)' "$scratch/release.json" > /dev/null \
         || fail "Release $tag is missing $name."
-    curl "${curl_flags[@]}" "$url" -o "$scratch/$name"
+    limits=("${metadata_limits[@]}")
+    if [[ "$name" == "$archive" ]]; then
+        limits=(--max-time 300 --retry-max-time 600)
+    fi
+    curl "${curl_flags[@]}" "${limits[@]}" "$url" -o "$scratch/$name" \
+        || fail "Could not download $name from GitHub."
 done
 # Only the exact selected ZIP may satisfy this check. Ignore other release
 # assets; never pass arbitrary filenames from the manifest to a local reader.

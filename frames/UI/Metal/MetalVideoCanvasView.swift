@@ -111,6 +111,7 @@ public final class NativeMetalView: NSView {
     public private(set) var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer?
     private static let plainSystemLayerExperiment =
         ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_PLAIN_VIDEO_LAYER"] == "1"
+    private let usesTimedSystemLayer: Bool
     private let usesPlainSystemLayer: Bool
     private let displaySynchronizer = AVSampleBufferRenderSynchronizer()
     private var displayReceiver: AVSampleBufferVideoRenderer.Receiver?
@@ -141,9 +142,14 @@ public final class NativeMetalView: NSView {
         self.init(renderer: renderer, usesPlainSystemLayer: Self.plainSystemLayerExperiment)
     }
 
-    init(renderer: MetalVideoRenderer?, usesPlainSystemLayer: Bool) {
+    init(
+        renderer: MetalVideoRenderer?,
+        usesPlainSystemLayer: Bool,
+        usesTimedSystemLayer: Bool = ProcessInfo.processInfo.environment["FRAMES_EXPERIMENT_TIMED_VIDEO_LAYER"] == "1"
+    ) {
         self.renderer = renderer
         self.usesPlainSystemLayer = usesPlainSystemLayer
+        self.usesTimedSystemLayer = usesTimedSystemLayer
         super.init(frame: .zero)
         self.wantsLayer = true
         setupMetalLayer()
@@ -152,6 +158,7 @@ public final class NativeMetalView: NSView {
     
     required init?(coder: NSCoder) {
         self.renderer = MetalVideoRenderer()
+        self.usesTimedSystemLayer = false
         self.usesPlainSystemLayer = Self.plainSystemLayerExperiment
         super.init(coder: coder)
         self.wantsLayer = true
@@ -226,6 +233,7 @@ public final class NativeMetalView: NSView {
         if !usesPlainSystemLayer { layer.addSublayer(sbdl) }
         self.sampleBufferDisplayLayer = sbdl
         displayReceiver = displaySynchronizer.sampleBufferReceiver(adding: sbdl.sampleBufferRenderer)
+        displaySynchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         displaySynchronizer.setRate(1, time: .zero)
         
         updatePresentationEngineLayers()
@@ -330,7 +338,26 @@ public final class NativeMetalView: NSView {
         presentationVisibilityDidChange()
     }
 
-    weak var playbackPipeline: PlaybackPipeline?
+    weak var playbackPipeline: PlaybackPipeline? {
+        didSet {
+            NotificationCenter.default.removeObserver(self, name: PlaybackPipeline.presentationSeekNotification, object: nil)
+            if playbackPipeline != nil {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(playbackDidSeek(_:)),
+                    name: PlaybackPipeline.presentationSeekNotification, object: nil
+                )
+            }
+        }
+    }
+
+    @objc private func playbackDidSeek(_ notification: Notification) {
+        guard let source = notification.object as? PlaybackPipeline, source === playbackPipeline,
+              sampleBufferDisplayLayer?.isHidden == false else { return }
+        lastEnqueuedBuffer = nil
+        redrawAfterEnqueue = false
+        needsRender = false
+        flushDirectDisplay(removingDisplayedImage: true)
+    }
 
     func detachPlaybackPipeline() {
         playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: false)
@@ -385,8 +412,18 @@ public final class NativeMetalView: NSView {
     public func setPlaybackState(isPlaying: Bool, frameRate: Float) {
         let fps = frameRate.isFinite && frameRate > 0 ? frameRate : 60
         guard isPlaying != self.isPlaying || fps != videoFrameRate else { return }
+        let playbackChanged = isPlaying != self.isPlaying
         self.isPlaying = isPlaying
         videoFrameRate = fps
+        if playbackChanged && usesTimedSystemLayer && sampleBufferDisplayLayer?.isHidden == false {
+            displaySynchronizer.setRate(isPlaying ? 1 : 0, time: .invalid)
+            if !isPlaying {
+                // Discard scheduled work, then present the retained frame once
+                // using the paused path. This also preserves the final frame at EOF.
+                redrawAfterEnqueue = currentBuffer != nil
+                flushDirectDisplay()
+            }
+        }
         if isPlaying { updateFrameRateCadence() }
         presentationVisibilityDidChange()
     }
@@ -539,7 +576,19 @@ public final class NativeMetalView: NSView {
             return
         }
         redrawAfterEnqueue = false
-        guard let sample = SampleBufferFactory.makeSampleBuffer(from: buffer, reusing: formatDescription) else { return }
+        let scheduledPTS: CMTime
+        if usesTimedSystemLayer, isPlaying, let playbackPipeline,
+           let pts = (CVBufferCopyAttachment(buffer, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue,
+           pts.isFinite {
+            let delay = playbackPipeline.presentationDelay(forPTS: pts)
+            scheduledPTS = displaySynchronizer.currentTime() + CMTime(seconds: delay, preferredTimescale: 60_000)
+        } else {
+            scheduledPTS = .invalid
+        }
+        guard let sample = SampleBufferFactory.makeSampleBuffer(
+            from: buffer, presentationTimeStamp: scheduledPTS, displayImmediately: !scheduledPTS.isNumeric,
+            reusing: formatDescription
+        ) else { return }
         formatDescription = CMSampleBufferGetFormatDescription(sample)
         let ready = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sample)
         displayEnqueueTask = Task { [weak self] in
@@ -559,7 +608,7 @@ public final class NativeMetalView: NSView {
         }
     }
 
-    private func flushDirectDisplay(removingDisplayedImage: Bool = false) {
+    func flushDirectDisplay(removingDisplayedImage: Bool = false) {
         guard let receiver = displayReceiver else { return }
         removeDisplayedImageOnFlush = removeDisplayedImageOnFlush || removingDisplayedImage
         guard displayFlushTask == nil else { return }
@@ -567,11 +616,17 @@ public final class NativeMetalView: NSView {
         pendingEnqueue?.cancel()
         displayFlushTask = Task { [weak self] in
             guard let self else { return }
+            if let pendingEnqueue {
+                // A flush releases a sender waiting for receiver readiness.
+                // Flush again after that sender exits to discard any frame it
+                // committed while the first flush was starting.
+                await receiver.flush(removingDisplayedImage: self.removeDisplayedImageOnFlush)
+                await pendingEnqueue.value
+            }
             repeat {
                 let removeImage = self.removeDisplayedImageOnFlush
                 self.removeDisplayedImageOnFlush = false
                 await receiver.flush(removingDisplayedImage: removeImage)
-                await pendingEnqueue?.value
             } while self.removeDisplayedImageOnFlush
             self.displayFlushTask = nil
             if self.redrawAfterEnqueue {
