@@ -126,6 +126,7 @@ nonisolated public struct FourCC: Equatable, Hashable, CustomStringConvertible, 
 // MARK: - MP4 Demuxer Errors
 
 public enum MP4DemuxerError: Error, CustomStringConvertible, Sendable {
+    case unsupportedPlaybackEdits
     case fileOpenFailed(String)
     case invalidBoxHeader(offset: UInt64)
     case missingMoovBox
@@ -136,6 +137,8 @@ public enum MP4DemuxerError: Error, CustomStringConvertible, Sendable {
 
     public var description: String {
         switch self {
+        case .unsupportedPlaybackEdits:
+            return "This movie uses timeline edits that require the system player."
         case .fileOpenFailed(let reason):
             return "MP4Demuxer: Failed to open file: \(reason)"
         case .invalidBoxHeader(let offset):
@@ -668,7 +671,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             }
         })
         for trakBox in trakBoxes {
-            if let parsedTrack = parseTrak(data: trakBox.payload) {
+            if let parsedTrack = try parseTrak(data: trakBox.payload) {
                 if parsedTrack.track.isSubtitle && chapterTrackIDs.contains(parsedTrack.track.trackNumber) { continue }
                 tracks[parsedTrack.track.trackNumber] = parsedTrack.track
                 trackPlaybackStates[parsedTrack.track.trackNumber] = parsedTrack
@@ -712,7 +715,33 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         }
     }
 
-    private func parseTrak(data: Data) -> MP4TrackPlaybackState? {
+    private func supportsNativeEditList(_ payload: Data) -> Bool {
+        guard payload.count >= 8 else { return false }
+        let count = payload.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian
+        }
+        if count == 0 { return true }
+        guard count == 1 else { return false }
+        let version = payload[payload.startIndex]
+        switch version {
+        case 0:
+            guard payload.count >= 20 else { return false }
+            return payload.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: 12, as: Int32.self).bigEndian >= 0 &&
+                    $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).bigEndian == 0x0001_0000
+            }
+        case 1:
+            guard payload.count >= 28 else { return false }
+            return payload.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: 16, as: Int64.self).bigEndian >= 0 &&
+                    $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self).bigEndian == 0x0001_0000
+            }
+        default:
+            return false
+        }
+    }
+
+    private func parseTrak(data: Data) throws -> MP4TrackPlaybackState? {
         let childBoxes = parseBoxList(data: data)
 
         // 1. Track Header Box (tkhd)
@@ -771,6 +800,13 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         let handlerType = FourCC(hdlrTypeVal)
         let trackType = mapHandlerToTrackType(handlerType)
 
+        if trackType == .video || trackType == .audio,
+           let edits = childBoxes.first(where: { $0.type == .edts }),
+           let list = parseBoxList(data: edits.payload).first(where: { $0.type == .elst }),
+           !supportsNativeEditList(list.payload) {
+            throw MP4DemuxerError.unsupportedPlaybackEdits
+        }
+
         // 5. Media Information Box (minf) -> Sample Table Box (stbl)
         guard let minfBox = mdiaChildren.first(where: { $0.type == .minf }) else { return nil }
         let minfChildren = parseBoxList(data: minfBox.payload)
@@ -803,15 +839,20 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         let singleDescription = stsdBox.payload.count >= 8
             && stsdBox.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian } == 1
             && stscEntries.allSatisfy { $0.descIndex == 1 }
+
         let samples: MP4SampleIndex
         let keyframeIndices: [Int]
         if trackType == .audio, singleDescription,
            MP4TrackPlaybackState.packedPCMCodecs.contains(sampleDescription.codecID.uppercased()),
            cttsEntries.isEmpty, syncSamples == nil, sttsEntries.count == 1,
            let timing = sttsEntries.first, Int(timing.count) == declaredSampleCount,
-           let compact = compactPCMIndex(count: declaredSampleCount, size: uniformSize,
-                                         duration: timing.delta, timescale: mediaTimescale,
-                                         stscEntries: stscEntries, chunkOffsets: chunkOffsets) {
+           uniformSize > 0, timing.delta > 0 {
+            // Invalid chunk offsets or coverage cannot be repaired by building
+            // the same index one sample at a time.
+            guard let compact = compactPCMIndex(count: declaredSampleCount, size: uniformSize,
+                                                duration: timing.delta, timescale: mediaTimescale,
+                                                stscEntries: stscEntries, chunkOffsets: chunkOffsets)
+            else { return nil }
             samples = compact
             keyframeIndices = []
         } else {
@@ -1224,7 +1265,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
 
         // 1. Compute file offsets for each sample
         var sampleOffsets = [UInt64]()
-        sampleOffsets.reserveCapacity(totalSamples)
+        sampleOffsets.reserveCapacity(min(totalSamples, 16_384))
 
         var sampleIdx = 0
         var stscIdx = 0

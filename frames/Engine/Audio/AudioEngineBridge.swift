@@ -10,6 +10,26 @@ import Foundation
 import AVFoundation
 import AudioToolbox
 
+nonisolated struct ScheduledAudioBuffers {
+    private var generation: UInt64 = 0
+    private(set) var count = 0
+
+    mutating func register() -> UInt64 {
+        count += 1
+        return generation
+    }
+
+    mutating func complete(generation: UInt64) {
+        guard generation == self.generation else { return }
+        count = max(0, count - 1)
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+        count = 0
+    }
+}
+
 nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     
     // MARK: - Properties
@@ -40,7 +60,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     private var hasAnchored = false
     private var hasScheduledFirstBuffer = false
     private var minimumSeekPTS: Double = 0.0
-    private var scheduledBufferCount: Int = 0
+    private var scheduledBuffers = ScheduledAudioBuffers()
     private var outputFailed = false
     private var lastScheduledPTS: Double = 0.0
     private var cachedMasterTime: Double = -1
@@ -199,6 +219,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         let stopWork = DispatchWorkItem { [self] in
             lock.lock()
             defer { lock.unlock() }
+            invalidateScheduledBuffers()
             playerNode.stop()
             audioEngine.stop()
             anchorPts = 0
@@ -209,9 +230,6 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
             minimumSeekPTS = 0
             lastScheduledPTS = 0
             cachedMasterTimeDate = 0
-            counterLock.lock()
-            scheduledBufferCount = 0
-            counterLock.unlock()
         }
         outputQueue.async(execute: stopWork)
         lock.unlock()
@@ -262,6 +280,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     }
 
     private func resetPlayerLocked(to pts: Double) {
+        invalidateScheduledBuffers()
         playerNode.stop()
         decoder?.reset()
         timePitchNode.reset()
@@ -273,9 +292,6 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         anchorSampleTime = 0
         lastReportedTime = pts
         lastScheduledPTS = pts
-        counterLock.lock()
-        scheduledBufferCount = 0
-        counterLock.unlock()
         hasAnchored = false
         hasScheduledFirstBuffer = false
         minimumSeekPTS = max(0.0, pts - 0.035)
@@ -286,12 +302,22 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         }
     }
     
+    private func invalidateScheduledBuffers() {
+        counterLock.lock()
+        scheduledBuffers.invalidate()
+        counterLock.unlock()
+    }
+
     // MARK: - Buffer Scheduling
     
     /// Uses the negotiated PCM format (including channel layout) and first-sample PTS.
     public func scheduleBuffer(_ pcmBuffer: AVAudioPCMBuffer, pts: Double, discontinuity: Bool = false) {
         guard pts.isFinite, pcmBuffer.frameLength > 0, pcmBuffer.format == outputFormat else { return }
         lock.lock()
+        guard !outputFailed else {
+            lock.unlock()
+            return
+        }
         if discontinuity { resetPlayerLocked(to: pts) }
         // Guard against pre-seek audio packets from earlier in the cluster
         if pts < minimumSeekPTS {
@@ -305,7 +331,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
             hasAnchored = false
         }
         counterLock.lock()
-        scheduledBufferCount += 1
+        let generation = scheduledBuffers.register()
         counterLock.unlock()
         let bufDur = pcmBuffer.format.sampleRate > 0 ? (Double(pcmBuffer.frameLength) / pcmBuffer.format.sampleRate) : 0.0
         lastScheduledPTS = max(lastScheduledPTS, pts + bufDur)
@@ -314,7 +340,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self = self else { return }
             self.counterLock.lock()
-            self.scheduledBufferCount = max(0, self.scheduledBufferCount - 1)
+            self.scheduledBuffers.complete(generation: generation)
             self.counterLock.unlock()
         }
         lock.unlock()
@@ -327,7 +353,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         defer { counterLock.unlock() }
         // Some devices never report the final played-back completion after
         // underrun. Give the output a grace period past its scheduled tail.
-        return !outputFailed && scheduledBufferCount > 0 && mediaTime < lastScheduledPTS + 1
+        return !outputFailed && scheduledBuffers.count > 0 && mediaTime < lastScheduledPTS + 1
     }
 
     /// Throttling predicate to prevent runaway audio decoding and excessive memory footprint.
@@ -335,14 +361,15 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         lock.lock()
         let current = isPlaying ? (lastReportedTime > 0 ? lastReportedTime : anchorPts) : anchorPts
         let scheduled = lastScheduledPTS
+        let failed = outputFailed
         let rateScale = Double(playbackRate)
         lock.unlock()
         counterLock.lock()
-        let count = scheduledBufferCount
+        let count = scheduledBuffers.count
         counterLock.unlock()
         let targetAhead = max(1.5, 1.5 * rateScale)
         let minBuffers = max(4, Int(ceil(4.0 * rateScale)))
-        return scheduled < (current + targetAhead) || count < minBuffers
+        return failed || scheduled < (current + targetAhead) || count < minBuffers
     }
     
     // MARK: - Master Clock Synchronization

@@ -730,6 +730,7 @@ public final class PlaybackPipeline: ObservableObject {
         case decoderUnavailable(String)
         case unsupportedContainer
         case audioUnavailable
+        case unsupportedPlaybackEdits
 
         public var errorDescription: String? {
             switch self {
@@ -739,6 +740,8 @@ public final class PlaybackPipeline: ObservableObject {
                 return "VideoToolbox could not open the video track (\(codecs)) on this Mac."
             case .unsupportedContainer:
                 return "Frames could not identify the media container."
+            case .unsupportedPlaybackEdits:
+                return "This movie’s timeline edits require macOS playback support."
             case .audioUnavailable:
                 return "Core Audio could not open an audio track in this file."
             }
@@ -763,6 +766,8 @@ public final class PlaybackPipeline: ObservableObject {
             case .ivf: return try IVFDemuxer(url: url)
             case .unknown: throw PlaybackLoadError.unsupportedContainer
             }
+        } catch MP4DemuxerError.unsupportedPlaybackEdits {
+            throw PlaybackLoadError.unsupportedPlaybackEdits
         } catch {
             throw PlaybackLoadError.demuxFailed(error)
         }
@@ -1834,6 +1839,7 @@ public final class PlaybackPipeline: ObservableObject {
             let maxTransientRetries = isNetworkSource ? 10 : 3
             let transientRetryDelayMs = isNetworkSource ? 100 : 25
             var eofDrainCompleted = false
+            var pendingAudioPacket: DemuxedPacket?
 
             // Queue occupancy reflects completed frames only. Limit outstanding
             // asynchronous submissions so a fast reader cannot outrun that budget.
@@ -1863,6 +1869,18 @@ public final class PlaybackPipeline: ObservableObject {
                 }
 
                 guard isCurrentGen() else { break }
+
+                if let packet = pendingAudioPacket {
+                    if let activeAudio, packet.trackNumber == routing.activeAudioTrackNumber {
+                        if (decoder == nil || videoBuffered) && !activeAudio.hasBufferHeadroom {
+                            controller.waitForHeadroom(timeoutMs: 30)
+                            continue
+                        }
+                        activeAudio.process(packet: packet)
+                    }
+                    pendingAudioPacket = nil
+                    continue
+                }
 
                 var shouldSleepAfterEOF = false
                 var readError: String?
@@ -1902,7 +1920,12 @@ public final class PlaybackPipeline: ObservableObject {
                                 submitVideo(packet, to: dec)
                             }
                         } else if let a = activeAudio, packet.trackNumber == activeAudioNum {
-                            a.process(packet: packet)
+                            // If video needs data, preserve progress through interleaved audio.
+                            if (decoder == nil || videoBuffered) && !a.hasBufferHeadroom {
+                                pendingAudioPacket = packet
+                            } else {
+                                a.process(packet: packet)
+                            }
                         } else if let subNum = activeSubNum, packet.trackNumber == subNum {
                             if let text = String(data: packet.data, encoding: .utf8) {
                                 let clean = SubtitleParser.cleanSubtitleCueText(text)
