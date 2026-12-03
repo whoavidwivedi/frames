@@ -662,6 +662,7 @@ public final class VideoPlayerEngine {
     }
 
     public func stepFrame(forward: Bool) {
+        guard currentURL != nil, !isAudioOnly else { return }
         pause()
         if isNativePipelineActive {
             nativePipeline.stepFrame(forward: forward)

@@ -369,6 +369,7 @@ public final class NativeMetalView: NSView {
         playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: visible)
         displayLink?.isPaused = !isPlaying || (!visible && playbackPipeline != nil)
         displaySleep.setActive(isPlaying && visible && currentBuffer != nil)
+        if !visible { needsRender = true }
         if visible && !isPlaying && needsRender {
             renderNow()
         }
@@ -423,6 +424,9 @@ public final class NativeMetalView: NSView {
                 redrawAfterEnqueue = currentBuffer != nil
                 flushDirectDisplay()
             }
+        }
+        if playbackChanged && !isPlaying && !usesTimedSystemLayer && currentBuffer != nil {
+            renderNow()
         }
         if isPlaying { updateFrameRateCadence() }
         presentationVisibilityDidChange()

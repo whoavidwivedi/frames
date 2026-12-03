@@ -268,7 +268,7 @@ public final class KeyboardHandler {
 
             // Capture Frame Snapshot: Command + S (⌘S)
             if isCommand && !isControl && !isOption && keyCode == 1 {
-                guard acceptsPlaybackCommands, engine.currentURL != nil else { return event }
+                guard acceptsPlaybackCommands, engine.currentURL != nil, !engine.isAudioOnly else { return event }
                 Task { @MainActor in await engine.captureSnapshot() }
                 return nil
             }
@@ -362,10 +362,12 @@ public final class KeyboardHandler {
                 return nil
 
             case .stepForward:
+                guard !engine.isAudioOnly else { return event }
                 Task { @MainActor in engine.stepFrame(forward: true) }
                 return nil
 
             case .stepBackward:
+                guard !engine.isAudioOnly else { return event }
                 Task { @MainActor in engine.stepFrame(forward: false) }
                 return nil
 
