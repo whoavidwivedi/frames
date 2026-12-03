@@ -662,6 +662,7 @@ public final class VideoPlayerEngine {
     }
 
     public func stepFrame(forward: Bool) {
+        guard currentURL != nil, !isAudioOnly else { return }
         pause()
         if isNativePipelineActive {
             nativePipeline.stepFrame(forward: forward)
@@ -836,6 +837,7 @@ public final class VideoPlayerEngine {
                           let candidate = self.availableAudioTracks.first(where: { $0.trackNumber == number }) else { return }
                     if succeeded {
                         self.selectedAudioTrack = candidate
+                        if self.isAudioOnly { self.metadata.codec = candidate.formatDescription }
                     } else {
                         self.audioTrackSelectionError = "Frames couldn’t decode \(candidate.title). The previous track is still selected."
                     }
@@ -1028,7 +1030,6 @@ public final class VideoPlayerEngine {
         isScrubbing = false
         player.pause()
         player.replaceCurrentItem(with: nil)
-        nativePipeline.prepareRenderer()
         isNativePipelineActive = true
         isPlaying = false
         isBuffering = false
@@ -1069,6 +1070,7 @@ public final class VideoPlayerEngine {
             }
 
             playbackSignposter.emitEvent("Native Player Ready")
+            isAudioOnly = nativePipeline.selectedVideoTrack == nil
             duration = nativePipeline.duration
             metadata.duration = nativePipeline.duration
             nativePipeline.setVolume(isMuted ? 0.0 : volume)
@@ -1097,6 +1099,11 @@ public final class VideoPlayerEngine {
                let preferred = audios.first(where: { $0.trackNumber == self.nativePipeline.preferredAudioTrackNumber }),
                preferred.id != selected.id {
                 self.audioTrackSelectionError = "Frames couldn’t decode \(preferred.title). Playing \(selected.title) instead."
+            }
+
+            if isAudioOnly, let selectedAudioTrack {
+                metadata.codec = selectedAudioTrack.formatDescription
+                metadata.decoderImplementationName = "Core Audio"
             }
 
             // Extract subtitle tracks from native demuxer

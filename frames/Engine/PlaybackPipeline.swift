@@ -730,6 +730,7 @@ public final class PlaybackPipeline: ObservableObject {
         case decoderUnavailable(String)
         case unsupportedContainer
         case audioUnavailable
+        case unsupportedPlaybackEdits
 
         public var errorDescription: String? {
             switch self {
@@ -739,6 +740,8 @@ public final class PlaybackPipeline: ObservableObject {
                 return "VideoToolbox could not open the video track (\(codecs)) on this Mac."
             case .unsupportedContainer:
                 return "Frames could not identify the media container."
+            case .unsupportedPlaybackEdits:
+                return "This movie’s timeline edits require macOS playback support."
             case .audioUnavailable:
                 return "Core Audio could not open an audio track in this file."
             }
@@ -748,7 +751,7 @@ public final class PlaybackPipeline: ObservableObject {
     /// Demuxer + decoder + audio engine built off the main actor, then installed in one hop.
     public struct PreparedPlayback: @unchecked Sendable {
         let demuxer: any MediaDemuxer
-        let decoder: VideoToolboxDecoder
+        let decoder: VideoToolboxDecoder?
         let audioEngine: AudioEngineBridge?
         let audioTrackNumber: UInt64?
         let preferredAudioTrackNumber: UInt64?
@@ -763,6 +766,8 @@ public final class PlaybackPipeline: ObservableObject {
             case .ivf: return try IVFDemuxer(url: url)
             case .unknown: throw PlaybackLoadError.unsupportedContainer
             }
+        } catch MP4DemuxerError.unsupportedPlaybackEdits {
+            throw PlaybackLoadError.unsupportedPlaybackEdits
         } catch {
             throw PlaybackLoadError.demuxFailed(error)
         }
@@ -789,7 +794,7 @@ public final class PlaybackPipeline: ObservableObject {
             }
             return nil
         }.first
-        guard let decoder else {
+        if decoder == nil && !demuxer.videoTracks.isEmpty {
             let codecs = demuxer.videoTracks.map(\.codecID).joined(separator: ", ")
             demuxer.close()
             throw PlaybackLoadError.decoderUnavailable(codecs.isEmpty ? "no video track" : codecs)
@@ -798,8 +803,8 @@ public final class PlaybackPipeline: ObservableObject {
         let preferred = preferredAudioTrack(in: demuxer, pref: pref)
         let candidates = [preferred].compactMap { $0 } + demuxer.audioTracks.filter { $0.trackNumber != preferred?.trackNumber }
         let audioEngine = candidates.lazy.compactMap { AudioEngineBridge(track: $0, initialRate: playbackRate) }.first
-        if !candidates.isEmpty && audioEngine == nil {
-            decoder.invalidate()
+        if audioEngine == nil && (decoder == nil || !candidates.isEmpty) {
+            decoder?.invalidate()
             demuxer.close()
             throw PlaybackLoadError.audioUnavailable
         }
@@ -890,9 +895,8 @@ public final class PlaybackPipeline: ObservableObject {
     }
 
     private func install(_ prepared: PreparedPlayback, url: URL) -> Bool {
-        prepareRenderer()
+        if prepared.decoder != nil { prepareRenderer() } else { releaseRenderer() }
         let demuxer = prepared.demuxer
-        let videoTrack = prepared.decoder.track
 
         // Defensive: callers normally stop first, but never let a previous
         // decoder write into the stores that are about to be cleared.
@@ -927,12 +931,13 @@ public final class PlaybackPipeline: ObservableObject {
         self.videoDecoder = prepared.decoder
 
         // Resolution-aware scrub cache scaling
-        do {
+        if let decoder = prepared.decoder {
+            let videoTrack = decoder.track
             let trackWidth = videoTrack.pixelWidth > 0 ? videoTrack.pixelWidth : videoTrack.displayWidth
             let trackHeight = videoTrack.pixelHeight > 0 ? videoTrack.pixelHeight : videoTrack.displayHeight
             if trackWidth > 0 && trackHeight > 0 {
                 scrubCache.updateCapacity(forWidth: trackWidth, height: trackHeight)
-            } else if let dims = prepared.decoder.videoDimensions, dims.width > 0, dims.height > 0 {
+            } else if let dims = decoder.videoDimensions, dims.width > 0, dims.height > 0 {
                 scrubCache.updateCapacity(forWidth: dims.width, height: dims.height)
             }
 
@@ -957,7 +962,7 @@ public final class PlaybackPipeline: ObservableObject {
         let q = self.frameQueue
         let cache = self.scrubCache
         let cacheGate = self.scrubCacheGate
-        prepared.decoder.setFrameHandler { frame in
+        prepared.decoder?.setFrameHandler { frame in
             decoderGate.performIfOpen {
                 if cacheGate.isEnabled {
                     cache.updateCapacity(forWidth: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
@@ -1350,12 +1355,18 @@ public final class PlaybackPipeline: ObservableObject {
         return nil
     }
 
+    static let presentationSeekNotification = Notification.Name("frames.nativePresentationSeek")
+
     /// Seeks to target timestamp with artifact-free GOP preroll decoding and scrub cache lookup.
     public func seek(to time: Double, isScrubbing: Bool = false) {
         cancelFrameStep()
         needsSeekAfterFrameStep = false
         guard let demuxer = demuxer else { return }
         
+        let previewVideo = isScrubbing && videoDecoder != nil
+        if !previewVideo || !isScrubbingActive {
+            NotificationCenter.default.post(name: Self.presentationSeekNotification, object: self)
+        }
         let gen = seekToken.next()
         self.isDemuxerEOF = false
         
@@ -1363,7 +1374,7 @@ public final class PlaybackPipeline: ObservableObject {
         feederTask?.cancel()
         feederTask = nil
         
-        if isScrubbing {
+        if previewVideo {
             scrubCacheGate.setEnabled(true)
             let enteringScrub = !isScrubbingActive
             isScrubbingActive = true
@@ -1427,7 +1438,11 @@ public final class PlaybackPipeline: ObservableObject {
         }
         
         // Immediately restart feeder loop (continuous if playing, precision GOP preroll if paused/scrubbing)
-        startFeederTask(demuxer: demuxer, targetSeekTime: isPlaying ? nil : time, generation: gen)
+        if isPlaying {
+            startFeederTask(demuxer: demuxer, generation: gen)
+        } else if videoDecoder != nil {
+            startFeederTask(demuxer: demuxer, targetSeekTime: time, generation: gen)
+        }
     }
 
     /// Drives the scrub worker to an intermediate target during a programmatic
@@ -1549,18 +1564,23 @@ public final class PlaybackPipeline: ObservableObject {
                 guard foundKeyframe, !Task.isCancelled else { continue }
                 dec.waitForFrames()
                 
-                // Deliver keyframe to Metal 3 canvas immediately (120fps direct presentation)
-                if let matched = cache.getFrame(forTargetPTS: keyframePTS, tolerance: 1.0) ?? cache.nearestFrame(to: targetPTS) {
-                    renderer?.updateFrame(matched.buffer)
+                // A new drag position or exact seek may arrive while the decoder drains.
+                // Validate and publish on the same actor that accepts those requests.
+                let shouldRefine = await MainActor.run { [weak self, keyframePTS] in
+                    guard let self, self.isScrubbingActive, self.scrubGeneration == generation,
+                          self.pendingScrubTarget == nil else { return false }
+                    if let matched = cache.getFrame(forTargetPTS: keyframePTS, tolerance: 1.0)
+                        ?? cache.nearestFrame(to: targetPTS) {
+                        renderer?.updateFrame(matched.buffer)
+                    }
+                    return targetPTS > keyframePTS + 0.04
                 }
-                
-                // If cursor paused briefly on this position, progressively refine up to targetPTS (max 12 frames)
-                let hasNewTarget = await MainActor.run { [weak self] in (self?.pendingScrubTarget != nil) || !(self?.isScrubbingActive ?? false) }
-                if !hasNewTarget && targetPTS > keyframePTS + 0.04 {
+                if shouldRefine {
                     var refinedPackets = 0
                     while refinedPackets < 15 && !Task.isCancelled {
                         let hasInterrupted = await MainActor.run { [weak self] in
-                            (self?.pendingScrubTarget != nil) || !(self?.isScrubbingActive ?? false)
+                            guard let self else { return true }
+                            return !self.isScrubbingActive || self.scrubGeneration != generation || self.pendingScrubTarget != nil
                         }
                         if hasInterrupted { break }
                         let reachedEnd: Bool = autoreleasepool {
@@ -1575,8 +1595,11 @@ public final class PlaybackPipeline: ObservableObject {
                         if reachedEnd { break }
                     }
                     dec.waitForFrames()
-                    if let exactMatched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
-                        renderer?.updateFrame(exactMatched.buffer)
+                    await MainActor.run { [weak self] in
+                        guard let self, self.isScrubbingActive, self.scrubGeneration == generation,
+                              self.pendingScrubTarget == nil,
+                              let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) else { return }
+                        renderer?.updateFrame(matched.buffer)
                     }
                 }
                 
@@ -1645,6 +1668,10 @@ public final class PlaybackPipeline: ObservableObject {
                 self.onTimeUpdate?(time)
             }
         }
+    }
+
+    func presentationDelay(forPTS pts: Double) -> Double {
+        max(0, (pts - currentPlaybackTime()) / Double(playbackRate))
     }
 
     private func resetClockTracker() {
@@ -1794,16 +1821,20 @@ public final class PlaybackPipeline: ObservableObject {
                 guard isCurrentGen() else { return }
                 decoder?.waitForFrames()
                 
-                // Select frame closest to targetPTS from scrub cache or frameQueue
-                if let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
-                    renderer?.updateFrame(matched.buffer)
-                } else if let candidate = q.frameClosest(to: targetPTS) {
-                    cache.insert(buffer: candidate.buffer, pts: candidate.pts)
-                    renderer?.updateFrame(candidate.buffer)
-                } else if let nearest = cache.nearestFrame(to: targetPTS) {
-                    renderer?.updateFrame(nearest.buffer)
-                } else if let first = q.firstFrame() {
-                    renderer?.updateFrame(first)
+                Task { @MainActor in
+                    // Decoder wait can overlap a later seek. Commit both cache and
+                    // renderer updates on the same actor that changes the generation.
+                    guard token.isCurrent(generation), !controller.isCancelled else { return }
+                    if let matched = cache.getFrame(forTargetPTS: targetPTS, tolerance: 0.35) {
+                        renderer?.updateFrame(matched.buffer)
+                    } else if let candidate = q.frameClosest(to: targetPTS) {
+                        cache.insert(buffer: candidate.buffer, pts: candidate.pts)
+                        renderer?.updateFrame(candidate.buffer)
+                    } else if let nearest = cache.nearestFrame(to: targetPTS) {
+                        renderer?.updateFrame(nearest.buffer)
+                    } else if let first = q.firstFrame() {
+                        renderer?.updateFrame(first)
+                    }
                 }
                 return
             }
@@ -1813,6 +1844,23 @@ public final class PlaybackPipeline: ObservableObject {
             let maxTransientRetries = isNetworkSource ? 10 : 3
             let transientRetryDelayMs = isNetworkSource ? 100 : 25
             var eofDrainCompleted = false
+            var pendingAudioPacket: DemuxedPacket?
+
+            // Queue occupancy reflects completed frames only. Limit outstanding
+            // asynchronous submissions so a fast reader cannot outrun that budget.
+            var submissionsSinceDrain = 0
+            func submitVideo(_ packet: DemuxedPacket, to decoder: VideoToolboxDecoder) {
+                withGate {
+                    guard isCurrentGen() else { return }
+                    if decoder.decode(packet: packet) {
+                        submissionsSinceDrain += 1
+                        if submissionsSinceDrain == 8 {
+                            decoder.waitForFrames()
+                            submissionsSinceDrain = 0
+                        }
+                    }
+                }
+            }
 
             while isCurrentGen() {
                 let videoBuffered = q.isAtFeederLimit
@@ -1827,6 +1875,24 @@ public final class PlaybackPipeline: ObservableObject {
 
                 guard isCurrentGen() else { break }
 
+                if let packet = pendingAudioPacket {
+                    if let activeAudio, packet.trackNumber == routing.activeAudioTrackNumber {
+                        if (decoder == nil || videoBuffered) && !activeAudio.hasBufferHeadroom {
+                            activeAudio.notifyOnNextBufferCompletion { [weak controller] in
+                                controller?.signalHeadroom()
+                            }
+                            if !activeAudio.hasBufferHeadroom {
+                                // Periodic fallback for devices that stop reporting completions.
+                                controller.waitForHeadroom(timeoutMs: 100)
+                            }
+                            continue
+                        }
+                        activeAudio.process(packet: packet)
+                    }
+                    pendingAudioPacket = nil
+                    continue
+                }
+
                 var shouldSleepAfterEOF = false
                 var readError: String?
                 autoreleasepool {
@@ -1834,7 +1900,7 @@ public final class PlaybackPipeline: ObservableObject {
                     // If video has drained below maxCount, decode the next packet from packetBuffer
                     if !videoBuffered, let deferredPacket = packetBuffer.dequeue() {
                         if let dec = decoder {
-                            withGate { _ = dec.decode(packet: deferredPacket) }
+                            submitVideo(deferredPacket, to: dec)
                         }
                         return
                     }
@@ -1862,10 +1928,15 @@ public final class PlaybackPipeline: ObservableObject {
                             if videoBuffered {
                                 packetBuffer.enqueue(packet)
                             } else {
-                                withGate { _ = dec.decode(packet: packet) }
+                                submitVideo(packet, to: dec)
                             }
                         } else if let a = activeAudio, packet.trackNumber == activeAudioNum {
-                            a.process(packet: packet)
+                            // If video needs data, preserve progress through interleaved audio.
+                            if (decoder == nil || videoBuffered) && !a.hasBufferHeadroom {
+                                pendingAudioPacket = packet
+                            } else {
+                                a.process(packet: packet)
+                            }
                         } else if let subNum = activeSubNum, packet.trackNumber == subNum {
                             if let text = String(data: packet.data, encoding: .utf8) {
                                 let clean = SubtitleParser.cleanSubtitleCueText(text)

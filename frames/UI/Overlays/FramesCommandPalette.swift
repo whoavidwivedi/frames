@@ -533,27 +533,29 @@ public struct FramesCommandPalette: View {
                 engine.skip(seconds: -30)
             })
 
-            items.append(PaletteCommand(
-                "Next Frame (Step Forward)",
-                id: "playback-step-forward",
-                icon: "forward.frame",
-                shortcut: ".",
-                keywords: ["frame", "step", "precision"],
-                group: playbackGroup
-            ) {
-                engine.stepFrame(forward: true)
-            })
+            if !engine.isAudioOnly {
+                items.append(PaletteCommand(
+                    "Next Frame (Step Forward)",
+                    id: "playback-step-forward",
+                    icon: "forward.frame",
+                    shortcut: ".",
+                    keywords: ["frame", "step", "precision"],
+                    group: playbackGroup
+                ) {
+                    engine.stepFrame(forward: true)
+                })
 
-            items.append(PaletteCommand(
-                "Previous Frame (Step Backward)",
-                id: "playback-step-backward",
-                icon: "backward.frame",
-                shortcut: ",",
-                keywords: ["frame", "step", "precision"],
-                group: playbackGroup
-            ) {
-                engine.stepFrame(forward: false)
-            })
+                items.append(PaletteCommand(
+                    "Previous Frame (Step Backward)",
+                    id: "playback-step-backward",
+                    icon: "backward.frame",
+                    shortcut: ",",
+                    keywords: ["frame", "step", "precision"],
+                    group: playbackGroup
+                ) {
+                    engine.stepFrame(forward: false)
+                })
+            }
 
             items.append(PaletteCommand(
                 "Normal Speed (1.0x)",
@@ -650,17 +652,19 @@ public struct FramesCommandPalette: View {
                 engine.activeInspectorSheet = (engine.activeInspectorSheet == .stats ? nil : .stats)
             })
 
-            items.append(PaletteCommand(
-                "Capture Frame Snapshot",
-                id: "playback-capture-snapshot",
-                subtitle: "Save high-res frame to ~/Pictures/Frames",
-                icon: "camera.viewfinder",
-                shortcut: "⌘S",
-                keywords: ["snapshot", "screenshot", "capture", "photo", "image", "frame", "save"],
-                group: playbackGroup
-            ) {
-                Task { @MainActor in await engine.captureSnapshot() }
-            })
+            if !engine.isAudioOnly {
+                items.append(PaletteCommand(
+                    "Capture Frame Snapshot",
+                    id: "playback-capture-snapshot",
+                    subtitle: "Save high-res frame to ~/Pictures/Frames",
+                    icon: "camera.viewfinder",
+                    shortcut: "⌘S",
+                    keywords: ["snapshot", "screenshot", "capture", "photo", "image", "frame", "save"],
+                    group: playbackGroup
+                ) {
+                    Task { @MainActor in await engine.captureSnapshot() }
+                })
+            }
 
             items.append(PaletteCommand(
                 "Jump to Beginning (00:00)",

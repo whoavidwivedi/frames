@@ -2,7 +2,10 @@ import AVFoundation
 import Foundation
 
 let args = CommandLine.arguments
-guard args.count == 3 else { fatalError("Usage: swift make-audio-tail-fixture.swift input.mp4 output.mov") }
+guard args.count == 3 || (args.count == 4 && args[3] == "--stereo-int16") else {
+    fatalError("Usage: swift make-audio-tail-fixture.swift input.mp4 output.mov [--stereo-int16]")
+}
+let stereo = args.count == 4
 let source = AVURLAsset(url: URL(fileURLWithPath: args[1]))
 let output = URL(fileURLWithPath: args[2])
 let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
@@ -15,7 +18,7 @@ let picture = composition.addMutableTrack(withMediaType: .video, preferredTrackI
 try picture.insertTimeRange(videoRange, of: video, at: .zero)
 
 let sampleRate = 48_000.0
-let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: stereo ? 2 : 1)!
 let lastClick = Int((videoRange.duration.seconds + 0.2) * sampleRate)
 let frameCount = lastClick + 4_800
 let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount))!
@@ -28,8 +31,14 @@ for click in [4_800, lastClick] {
         samples[click + offset] = Float(0.7 * envelope * sin(2 * .pi * 1000 * Double(offset) / sampleRate))
     }
 }
+if stereo {
+    pcm.floatChannelData![1].update(from: samples, count: frameCount)
+}
 do {
-    let file = try AVAudioFile(forWriting: temporary, settings: format.settings)
+    let fileFormat = stereo
+        ? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 2, interleaved: true)!
+        : format
+    let file = try AVAudioFile(forWriting: temporary, settings: fileFormat.settings)
     try file.write(from: pcm)
 }
 
