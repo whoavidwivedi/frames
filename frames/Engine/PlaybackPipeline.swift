@@ -751,7 +751,7 @@ public final class PlaybackPipeline: ObservableObject {
     /// Demuxer + decoder + audio engine built off the main actor, then installed in one hop.
     public struct PreparedPlayback: @unchecked Sendable {
         let demuxer: any MediaDemuxer
-        let decoder: VideoToolboxDecoder
+        let decoder: VideoToolboxDecoder?
         let audioEngine: AudioEngineBridge?
         let audioTrackNumber: UInt64?
         let preferredAudioTrackNumber: UInt64?
@@ -794,7 +794,7 @@ public final class PlaybackPipeline: ObservableObject {
             }
             return nil
         }.first
-        guard let decoder else {
+        if decoder == nil && !demuxer.videoTracks.isEmpty {
             let codecs = demuxer.videoTracks.map(\.codecID).joined(separator: ", ")
             demuxer.close()
             throw PlaybackLoadError.decoderUnavailable(codecs.isEmpty ? "no video track" : codecs)
@@ -803,8 +803,8 @@ public final class PlaybackPipeline: ObservableObject {
         let preferred = preferredAudioTrack(in: demuxer, pref: pref)
         let candidates = [preferred].compactMap { $0 } + demuxer.audioTracks.filter { $0.trackNumber != preferred?.trackNumber }
         let audioEngine = candidates.lazy.compactMap { AudioEngineBridge(track: $0, initialRate: playbackRate) }.first
-        if !candidates.isEmpty && audioEngine == nil {
-            decoder.invalidate()
+        if audioEngine == nil && (decoder == nil || !candidates.isEmpty) {
+            decoder?.invalidate()
             demuxer.close()
             throw PlaybackLoadError.audioUnavailable
         }
@@ -895,9 +895,8 @@ public final class PlaybackPipeline: ObservableObject {
     }
 
     private func install(_ prepared: PreparedPlayback, url: URL) -> Bool {
-        prepareRenderer()
+        if prepared.decoder != nil { prepareRenderer() } else { releaseRenderer() }
         let demuxer = prepared.demuxer
-        let videoTrack = prepared.decoder.track
 
         // Defensive: callers normally stop first, but never let a previous
         // decoder write into the stores that are about to be cleared.
@@ -932,12 +931,13 @@ public final class PlaybackPipeline: ObservableObject {
         self.videoDecoder = prepared.decoder
 
         // Resolution-aware scrub cache scaling
-        do {
+        if let decoder = prepared.decoder {
+            let videoTrack = decoder.track
             let trackWidth = videoTrack.pixelWidth > 0 ? videoTrack.pixelWidth : videoTrack.displayWidth
             let trackHeight = videoTrack.pixelHeight > 0 ? videoTrack.pixelHeight : videoTrack.displayHeight
             if trackWidth > 0 && trackHeight > 0 {
                 scrubCache.updateCapacity(forWidth: trackWidth, height: trackHeight)
-            } else if let dims = prepared.decoder.videoDimensions, dims.width > 0, dims.height > 0 {
+            } else if let dims = decoder.videoDimensions, dims.width > 0, dims.height > 0 {
                 scrubCache.updateCapacity(forWidth: dims.width, height: dims.height)
             }
 
@@ -962,7 +962,7 @@ public final class PlaybackPipeline: ObservableObject {
         let q = self.frameQueue
         let cache = self.scrubCache
         let cacheGate = self.scrubCacheGate
-        prepared.decoder.setFrameHandler { frame in
+        prepared.decoder?.setFrameHandler { frame in
             decoderGate.performIfOpen {
                 if cacheGate.isEnabled {
                     cache.updateCapacity(forWidth: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
@@ -1363,7 +1363,8 @@ public final class PlaybackPipeline: ObservableObject {
         needsSeekAfterFrameStep = false
         guard let demuxer = demuxer else { return }
         
-        if !isScrubbing || !isScrubbingActive {
+        let previewVideo = isScrubbing && videoDecoder != nil
+        if !previewVideo || !isScrubbingActive {
             NotificationCenter.default.post(name: Self.presentationSeekNotification, object: self)
         }
         let gen = seekToken.next()
@@ -1373,7 +1374,7 @@ public final class PlaybackPipeline: ObservableObject {
         feederTask?.cancel()
         feederTask = nil
         
-        if isScrubbing {
+        if previewVideo {
             scrubCacheGate.setEnabled(true)
             let enteringScrub = !isScrubbingActive
             isScrubbingActive = true
@@ -1437,7 +1438,11 @@ public final class PlaybackPipeline: ObservableObject {
         }
         
         // Immediately restart feeder loop (continuous if playing, precision GOP preroll if paused/scrubbing)
-        startFeederTask(demuxer: demuxer, targetSeekTime: isPlaying ? nil : time, generation: gen)
+        if isPlaying {
+            startFeederTask(demuxer: demuxer, generation: gen)
+        } else if videoDecoder != nil {
+            startFeederTask(demuxer: demuxer, targetSeekTime: time, generation: gen)
+        }
     }
 
     /// Drives the scrub worker to an intermediate target during a programmatic
@@ -1873,7 +1878,13 @@ public final class PlaybackPipeline: ObservableObject {
                 if let packet = pendingAudioPacket {
                     if let activeAudio, packet.trackNumber == routing.activeAudioTrackNumber {
                         if (decoder == nil || videoBuffered) && !activeAudio.hasBufferHeadroom {
-                            controller.waitForHeadroom(timeoutMs: 30)
+                            activeAudio.notifyOnNextBufferCompletion { [weak controller] in
+                                controller?.signalHeadroom()
+                            }
+                            if !activeAudio.hasBufferHeadroom {
+                                // Periodic fallback for devices that stop reporting completions.
+                                controller.waitForHeadroom(timeoutMs: 100)
+                            }
                             continue
                         }
                         activeAudio.process(packet: packet)

@@ -19,9 +19,11 @@ nonisolated struct ScheduledAudioBuffers {
         return generation
     }
 
-    mutating func complete(generation: UInt64) {
-        guard generation == self.generation else { return }
-        count = max(0, count - 1)
+    @discardableResult
+    mutating func complete(generation: UInt64) -> Bool {
+        guard generation == self.generation, count > 0 else { return false }
+        count -= 1
+        return true
     }
 
     mutating func invalidate() {
@@ -61,6 +63,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     private var hasScheduledFirstBuffer = false
     private var minimumSeekPTS: Double = 0.0
     private var scheduledBuffers = ScheduledAudioBuffers()
+    private var onNextBufferCompletion: (@Sendable () -> Void)?
     private var outputFailed = false
     private var lastScheduledPTS: Double = 0.0
     private var cachedMasterTime: Double = -1
@@ -305,7 +308,16 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     private func invalidateScheduledBuffers() {
         counterLock.lock()
         scheduledBuffers.invalidate()
+        let wake = onNextBufferCompletion
+        onNextBufferCompletion = nil
         counterLock.unlock()
+        wake?()
+    }
+
+    func notifyOnNextBufferCompletion(_ wake: @escaping @Sendable () -> Void) {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        onNextBufferCompletion = wake
     }
 
     // MARK: - Buffer Scheduling
@@ -340,8 +352,11 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self = self else { return }
             self.counterLock.lock()
-            self.scheduledBuffers.complete(generation: generation)
+            let completed = self.scheduledBuffers.complete(generation: generation)
+            let wake = completed ? self.onNextBufferCompletion : nil
+            if completed { self.onNextBufferCompletion = nil }
             self.counterLock.unlock()
+            wake?()
         }
         lock.unlock()
     }
@@ -363,10 +378,10 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         let scheduled = lastScheduledPTS
         let failed = outputFailed
         let rateScale = Double(playbackRate)
-        lock.unlock()
         counterLock.lock()
         let count = scheduledBuffers.count
         counterLock.unlock()
+        lock.unlock()
         let targetAhead = max(1.5, 1.5 * rateScale)
         let minBuffers = max(4, Int(ceil(4.0 * rateScale)))
         return failed || scheduled < (current + targetAhead) || count < minBuffers

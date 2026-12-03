@@ -15,6 +15,8 @@ struct Reading: Encodable {
     let processUserSeconds: Double?
     let processSystemSeconds: Double?
     let processPhysicalFootprintBytes: UInt64?
+    let processPackageIdleWakeups: UInt64?
+    let processInterruptWakeups: UInt64?
     let batteryPercent: Int?
     let powerSource: String?
     let lowPowerMode: Bool
@@ -115,6 +117,8 @@ while true {
     try emit(Reading(elapsedSeconds: elapsed, processUserSeconds: snapshot.map { Double($0.ri_user_time) * secondsPerTick },
                      processSystemSeconds: snapshot.map { Double($0.ri_system_time) * secondsPerTick },
                      processPhysicalFootprintBytes: snapshot?.ri_phys_footprint,
+                     processPackageIdleWakeups: snapshot?.ri_pkg_idle_wkups,
+                     processInterruptWakeups: snapshot?.ri_interrupt_wkups,
                      batteryPercent: power.batteryPercent, powerSource: power.name,
                      lowPowerMode: process.isLowPowerModeEnabled, thermalState: thermalStateName(process.thermalState)))
     if elapsed >= seconds { break }

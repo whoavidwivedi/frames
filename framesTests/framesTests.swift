@@ -512,6 +512,133 @@ final class FramesTests: XCTestCase {
         }
     }
 
+    func testAudioOnlyMatroskaPlaysNativelyWithoutMetalThroughEOF() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mka")
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: url)
+        }
+        try makeAudioOnlyMatroska().write(to: url)
+
+        let movie = try XCTUnwrap(resolveTestMediaURL())
+        engine.loadMedia(from: movie, autoPlay: false)
+        let movieDeadline = ContinuousClock.now + .seconds(5)
+        while engine.duration <= 0, engine.playbackError == nil, ContinuousClock.now < movieDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertNotNil(engine.nativePipeline.renderer)
+
+        engine.loadMedia(from: url, initialSeekTime: 0.1, autoPlay: false)
+        let loadDeadline = ContinuousClock.now + .seconds(5)
+        while engine.duration <= 0, engine.playbackError == nil, ContinuousClock.now < loadDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertTrue(engine.isAudioOnly)
+        XCTAssertNil(engine.player.currentItem)
+        XCTAssertNil(engine.nativePipeline.renderer)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.duration, 0.6, accuracy: 0.001)
+
+        XCTAssertEqual(engine.nativePipeline.currentTime, 0.1, accuracy: 0.001)
+        engine.seek(to: 0.2, exact: true)
+        XCTAssertEqual(engine.nativePipeline.currentTime, 0.2, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertNil(engine.nativePipeline.renderer)
+
+        XCTAssertEqual(engine.availableAudioTracks.count, 2)
+        let alternate = try XCTUnwrap(engine.availableAudioTracks.first { $0.id != engine.selectedAudioTrack?.id })
+        engine.selectAudioTrack(alternate)
+        let switchDeadline = ContinuousClock.now + .seconds(3)
+        while engine.selectedAudioTrack?.id != alternate.id && ContinuousClock.now < switchDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(engine.selectedAudioTrack?.id, alternate.id)
+        XCTAssertEqual(engine.metadata.codec, alternate.formatDescription)
+        XCTAssertEqual(engine.nativePipeline.currentTime, 0.2, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+
+        var completionCount = 0
+        engine.onPlaybackEnded = { completionCount += 1 }
+        engine.play()
+        XCTAssertTrue(engine.isPlaying)
+        let playbackDeadline = ContinuousClock.now + .seconds(5)
+        var advancedBeforeEnd = false
+        while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < playbackDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+            if engine.currentTime > 0.22, engine.currentTime < engine.duration {
+                advancedBeforeEnd = true
+            }
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(advancedBeforeEnd, "Audio must advance the playback clock without a video surface")
+        XCTAssertTrue(engine.nativePipeline.isDemuxerEOF)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(engine.currentTime, engine.duration, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertNil(engine.nativePipeline.renderer)
+    }
+
+    private func makeAudioOnlyMatroska() -> Data {
+        func element(_ id: [UInt8], _ payload: [UInt8]) -> [UInt8] {
+            // The largest element uses a three-byte EBML size.
+            let length = payload.count
+            if length < 0x7F { return id + [0x80 | UInt8(length)] + payload }
+            if length < 0x3FFF {
+                return id + [0x40 | UInt8(length >> 8), UInt8(truncatingIfNeeded: length)] + payload
+            }
+            return id + [0x20 | UInt8(length >> 16), UInt8(truncatingIfNeeded: length >> 8),
+                         UInt8(truncatingIfNeeded: length)] + payload
+        }
+        func float64(_ value: Double) -> [UInt8] {
+            let bigEndian = value.bitPattern.bigEndian
+            return withUnsafeBytes(of: bigEndian) { Array($0) }
+        }
+
+        let header = element([0x1A, 0x45, 0xDF, 0xA3], [
+            0x42, 0x86, 0x81, 1, 0x42, 0xF7, 0x81, 1, // EBML versions
+            0x42, 0xF2, 0x81, 4, 0x42, 0xF3, 0x81, 8 // ID and size limits
+        ] + element([0x42, 0x82], Array("matroska".utf8)) + [
+            0x42, 0x87, 0x81, 4, 0x42, 0x85, 0x81, 2 // Matroska versions
+        ])
+        let appName = Array("FramesTests".utf8)
+        let info = element([0x15, 0x49, 0xA9, 0x66],
+                           element([0x44, 0x89], float64(600)) +
+                           element([0x4D, 0x80], appName) + element([0x57, 0x41], appName))
+        let audio = element([0xE1], element([0xB5], float64(48_000)) + [
+            0x9F, 0x81, 1, 0x62, 0x64, 0x81, 16 // Channel count and bit depth
+        ])
+        func track(_ number: UInt8) -> [UInt8] {
+            element([0xAE], [
+                0xD7, 0x81, number, 0x73, 0xC5, 0x81, number, 0x83, 0x81, 2,
+                0x23, 0xE3, 0x83, 0x84, 0x01, 0x31, 0x2D, 0x00 // 20 ms blocks
+            ] + element([0x86], Array("A_PCM/INT/LIT".utf8)) + audio)
+        }
+        var segment = info + element([0x16, 0x54, 0xAE, 0x6B], track(1) + track(2))
+
+        // 20 ms of mono 16-bit PCM per block. The short integer waveform repeats seamlessly.
+        var pcm: [UInt8] = []
+        for frame in 0..<960 {
+            let sample = Int16((24 - abs(frame % 96 - 48)) * 80).littleEndian
+            pcm.append(contentsOf: withUnsafeBytes(of: sample) { Array($0) })
+        }
+        for clusterTime in stride(from: 0, to: 600, by: 100) {
+            var cluster = element([0xE7], [UInt8(clusterTime >> 8), UInt8(truncatingIfNeeded: clusterTime)])
+            for blockTime in stride(from: 0, to: 100, by: 20) {
+                cluster += element([0xA3], [0x81, 0, UInt8(blockTime), 0x80] + pcm)
+                cluster += element([0xA3], [0x82, 0, UInt8(blockTime), 0x80] + pcm)
+            }
+            segment += element([0x1F, 0x43, 0xB6, 0x75], cluster)
+        }
+        return Data(header + element([0x18, 0x53, 0x80, 0x67], segment))
+    }
+
     func testAudioOnlyFileLoadsThroughSystemPlayer() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         let engine = VideoPlayerEngine()
