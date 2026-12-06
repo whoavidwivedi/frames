@@ -1242,15 +1242,19 @@ final class FramesTests: XCTestCase {
             try? FileManager.default.removeItem(at: url)
         }
 
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
         buffer.frameLength = 48_000
-        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        let samples = try XCTUnwrap(buffer.floatChannelData)
         for frame in 0..<Int(buffer.frameLength) {
-            samples[frame] = Float(sin(2 * Double.pi * 440 * Double(frame) / 48_000)) * 0.25
+            let seconds = Double(frame) / 48_000
+            samples[0][frame] = Float(sin(2 * Double.pi * 440 * seconds)) * 0.25
+            samples[1][frame] = Float(sin(2 * Double.pi * 880 * seconds)) * 0.25
         }
         do {
-            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let pcm = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                                  channels: 2, interleaved: true))
+            let file = try AVAudioFile(forWriting: url, settings: pcm.settings)
             try file.write(from: buffer)
         }
 
@@ -1268,6 +1272,25 @@ final class FramesTests: XCTestCase {
         XCTAssertFalse(engine.isPlaying)
 
         let item = try XCTUnwrap(engine.player.currentItem)
+        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+        let audio = try XCTUnwrap(tracks.first)
+        let descriptions = try await audio.load(.formatDescriptions)
+        let description = try XCTUnwrap(descriptions.first)
+        let stream = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(description)).pointee
+        XCTAssertEqual(stream.mFormatID, kAudioFormatLinearPCM)
+        XCTAssertEqual(stream.mChannelsPerFrame, 2)
+        XCTAssertEqual(stream.mBitsPerChannel, 16)
+
+        engine.play()
+        let playbackDeadline = clock.now + .seconds(5)
+        while !engine.hasEnded, engine.playbackError == nil, clock.now < playbackDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(engine.player.currentTime().seconds, 1, accuracy: 0.01)
+        XCTAssertFalse(engine.isPlaying)
+
         let failure = NSError(domain: "FramesTests", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "Audio output stopped unexpectedly."
         ])
@@ -2697,6 +2720,17 @@ final class FramesTests: XCTestCase {
     }
 
     func testMixedMOVWithAACPrimingPlaysThroughSystemEOF() async throws {
+        try await verifyMixedMOVWithAACPriming(video: "stereo-pcm.mov", codec: kCMVideoCodecType_H264,
+                                               duration: CMTime(value: 1, timescale: 2), resumeTime: 0.15)
+    }
+
+    func testHEVCMain10MOVWithAACPrimingPlaysThroughSystemEOF() async throws {
+        try await verifyMixedMOVWithAACPriming(video: "uhd-main10.mp4", codec: kCMVideoCodecType_HEVC,
+                                               duration: CMTime(value: 1, timescale: 6), resumeTime: 0.04)
+    }
+
+    private func verifyMixedMOVWithAACPriming(video: String, codec: OSType,
+                                              duration: CMTime, resumeTime: Double) async throws {
         let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures")
         var audio = try Data(contentsOf: fixtures.appendingPathComponent("aac-end-edit.m4a"))
@@ -2713,9 +2747,8 @@ final class FramesTests: XCTestCase {
         try audio.write(to: audioFile)
 
         let composition = AVMutableComposition()
-        let duration = CMTime(value: 1, timescale: 2)
         let media: [(AVMediaType, URL)] = [
-            (.video, fixtures.appendingPathComponent("stereo-pcm.mov")),
+            (.video, fixtures.appendingPathComponent(video)),
             (.audio, audioFile)
         ]
         for (type, file) in media {
@@ -2731,12 +2764,16 @@ final class FramesTests: XCTestCase {
         let exporter = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
         try await exporter.export(to: movieFile, as: .mov)
         let exportedAsset = AVURLAsset(url: movieFile)
+        let videoTracks = try await exportedAsset.loadTracks(withMediaType: .video)
+        let exportedVideo = try XCTUnwrap(videoTracks.first)
+        let descriptions = try await exportedVideo.load(.formatDescriptions)
+        XCTAssertEqual(CMFormatDescriptionGetMediaSubType(try XCTUnwrap(descriptions.first)), codec)
         let exportedAudioTracks = try await exportedAsset.loadTracks(withMediaType: .audio)
         let exportedAudio = try XCTUnwrap(exportedAudioTracks.first)
         let segments = try await exportedAudio.load(.segments)
         let audioEdit = try XCTUnwrap(segments.first)
         XCTAssertGreaterThan(audioEdit.timeMapping.source.start.seconds, 0)
-        XCTAssertGreaterThan(audioEdit.timeMapping.target.end.seconds, 0.15)
+        XCTAssertGreaterThan(audioEdit.timeMapping.target.end.seconds, resumeTime)
         XCTAssertThrowsError(try MP4Demuxer(url: movieFile)) { error in
             guard case MP4DemuxerError.unsupportedPlaybackEdits = error else {
                 return XCTFail("Unexpected error: \(error)")
@@ -2745,17 +2782,17 @@ final class FramesTests: XCTestCase {
 
         let engine = VideoPlayerEngine()
         defer { engine.unloadMedia() }
-        engine.loadMedia(from: movieFile, initialSeekTime: 0.15, autoPlay: false)
+        engine.loadMedia(from: movieFile, initialSeekTime: resumeTime, autoPlay: false)
         let loadDeadline = ContinuousClock.now + .seconds(8)
         while (engine.player.currentItem?.status != .readyToPlay ||
-               abs(engine.player.currentTime().seconds - 0.15) > 0.05) &&
+               abs(engine.player.currentTime().seconds - resumeTime) > 0.05) &&
               engine.playbackError == nil && ContinuousClock.now < loadDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNil(engine.playbackError)
         XCTAssertFalse(engine.isNativePipelineActive)
         XCTAssertEqual(engine.player.currentItem?.status, .readyToPlay)
-        XCTAssertEqual(engine.player.currentTime().seconds, 0.15, accuracy: 0.05)
+        XCTAssertEqual(engine.player.currentTime().seconds, resumeTime, accuracy: 0.05)
 
         engine.play()
         let playbackDeadline = ContinuousClock.now + .seconds(5)
