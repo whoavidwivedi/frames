@@ -42,6 +42,8 @@ nonisolated public struct DemuxedTrack: Sendable, Identifiable {
     public let pcmFormatFlags: UInt32
     /// Byte order declared by an `enda` extension box (`true` = big-endian).
     public let pcmBigEndian: Bool?
+    public let codecDelayNs: UInt64
+    public let seekPreRollNs: UInt64
 
     // Metadata
     public let name: String?
@@ -69,6 +71,8 @@ nonisolated public struct DemuxedTrack: Sendable, Identifiable {
         bitDepth: Int = 16,
         pcmFormatFlags: UInt32 = 0,
         pcmBigEndian: Bool? = nil,
+        codecDelayNs: UInt64 = 0,
+        seekPreRollNs: UInt64 = 0,
         name: String? = nil,
         language: String? = nil,
         isDefault: Bool = false,
@@ -93,6 +97,8 @@ nonisolated public struct DemuxedTrack: Sendable, Identifiable {
         self.bitDepth = bitDepth
         self.pcmFormatFlags = pcmFormatFlags
         self.pcmBigEndian = pcmBigEndian
+        self.codecDelayNs = codecDelayNs
+        self.seekPreRollNs = seekPreRollNs
         self.name = name
         self.language = language
         self.isDefault = isDefault

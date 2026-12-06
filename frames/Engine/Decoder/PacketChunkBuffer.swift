@@ -264,3 +264,67 @@ nonisolated public final class PacketChunkBuffer: @unchecked Sendable {
         return gopIndex.count
     }
 }
+
+/// Bounded, contiguous decode history owned by the video feeder queue.
+nonisolated struct HiddenVideoPacketHistory {
+    private static let packetLimit = 128
+    private static let byteLimit = 8 * 1024 * 1024
+
+    private var ring: [DemuxedPacket?] = Array(repeating: nil, count: packetLimit)
+    private var head = 0
+    private var count = 0
+    private var bytes = 0
+
+    mutating func append(_ packet: DemuxedPacket) {
+        let packetBytes = packet.data.count
+        guard packetBytes <= Self.byteLimit else {
+            removeAll()
+            return
+        }
+
+        while count == Self.packetLimit || bytes > Self.byteLimit - packetBytes {
+            // A retained suffix must still begin at a random-access point.
+            removeFirst()
+            while count > 0, ring[head]?.isKeyframe != true {
+                removeFirst()
+            }
+        }
+
+        guard count > 0 || packet.isKeyframe else { return }
+        ring[index(at: count)] = packet
+        count += 1
+        bytes += packetBytes
+    }
+
+    mutating func removeAll() {
+        while count > 0 {
+            removeFirst()
+        }
+    }
+
+    func packetsForRestore(at target: Double) -> ArraySlice<DemuxedPacket>? {
+        guard target.isFinite,
+              let start = (0..<count).last(where: { offset in
+                  guard let packet = ring[index(at: offset)] else { return false }
+                  return packet.isKeyframe && packet.pts <= target
+              }) else { return nil }
+        var packets: [DemuxedPacket] = []
+        packets.reserveCapacity(count - start)
+        for offset in start..<count {
+            guard let packet = ring[index(at: offset)] else { return nil }
+            packets.append(packet)
+        }
+        return packets[...]
+    }
+
+    private func index(at offset: Int) -> Int {
+        (head + offset) % Self.packetLimit
+    }
+
+    private mutating func removeFirst() {
+        bytes -= ring[head]?.data.count ?? 0
+        ring[head] = nil
+        head = index(at: 1)
+        count -= 1
+    }
+}

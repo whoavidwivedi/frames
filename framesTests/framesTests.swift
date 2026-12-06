@@ -254,6 +254,7 @@ final class FramesTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(displayedSignature() == expected, "The system layer did not display the exact-seek frame")
+        XCTAssertEqual(pipeline.displayedFrameBuffer.flatMap(lumaSignature), expected)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(try XCTUnwrap(displayedPTS()), target, accuracy: tolerance)
         XCTAssertTrue(displayedSignature() == expected)
@@ -298,18 +299,35 @@ final class FramesTests: XCTestCase {
         }
         pipeline.play()
         canvas.setPlaybackState(isPlaying: true, frameRate: 30)
+        window.orderOut(nil)
+        let hiddenDeadline = ContinuousClock.now + .seconds(1)
+        while canvas.isVideoPresentationVisible && ContinuousClock.now < hiddenDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(canvas.isVideoPresentationVisible)
         let eofDeadline = ContinuousClock.now + .seconds(8)
         while !reachedEOF && ContinuousClock.now < eofDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(reachedEOF)
-        XCTAssertEqual(try XCTUnwrap(displayedPTS()), 3.6, accuracy: 0.10)
-        let finalSignature = try XCTUnwrap(renderer.currentBuffer.flatMap(lumaSignature))
-        let finalFrameDeadline = ContinuousClock.now + .seconds(2)
-        while displayedSignature() != finalSignature && ContinuousClock.now < finalFrameDeadline {
+        XCTAssertEqual(pipeline.currentTime, pipeline.duration, accuracy: 0.001)
+        window.orderFrontRegardless()
+        let finalFrameDeadline = ContinuousClock.now + .seconds(3)
+        var restoredFinalFrame = false
+        while ContinuousClock.now < finalFrameDeadline {
+            if let pts = displayedPTS(), abs(pts - 3.6) <= 0.1,
+               let finalSignature = renderer.currentBuffer.flatMap(lumaSignature),
+               displayedSignature() == finalSignature {
+                restoredFinalFrame = true
+                break
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertTrue(displayedSignature() == finalSignature, "The system renderer did not hold the final frame")
+        try XCTSkipUnless(restoredFinalFrame || canvas.isVideoPresentationVisible,
+                          "The test window did not become visible again after being brought forward.")
+        XCTAssertEqual(pipeline.currentTime, pipeline.duration, accuracy: 0.001)
+        XCTAssertTrue(pipeline.isDemuxerEOF)
+        XCTAssertTrue(restoredFinalFrame, "The system renderer did not restore the final frame after reveal (PTS \(String(describing: displayedPTS())), duration \(pipeline.duration), visible \(canvas.isVideoPresentationVisible))")
     }
 
     func testLatestSeekWinsAfterRapidFileSwitch() async throws {
@@ -512,6 +530,49 @@ final class FramesTests: XCTestCase {
         }
     }
 
+    func testAudioTrackSwitchPreservesReplacementSessionWithReusedTrackNumbers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let engine = VideoPlayerEngine()
+        defer {
+            engine.unloadMedia()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let first = directory.appendingPathComponent("first.mka")
+        let replacement = directory.appendingPathComponent("replacement.mka")
+        let audio = makeAudioOnlyMatroska()
+        try audio.write(to: first)
+        try audio.write(to: replacement)
+
+        engine.loadMedia(from: first, initialSeekTime: 0.1, autoPlay: false)
+        let firstDeadline = ContinuousClock.now + .seconds(5)
+        while engine.availableAudioTracks.count < 2, engine.playbackError == nil, ContinuousClock.now < firstDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let originalAlternate = try XCTUnwrap(engine.availableAudioTracks.first { $0.id != engine.selectedAudioTrack?.id })
+        engine.selectAudioTrack(originalAlternate)
+        engine.loadMedia(from: replacement, initialSeekTime: 0.3, autoPlay: false)
+
+        let replacementDeadline = ContinuousClock.now + .seconds(5)
+        while engine.availableAudioTracks.count < 2, engine.playbackError == nil, ContinuousClock.now < replacementDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let alternate = try XCTUnwrap(engine.availableAudioTracks.first { $0.id != engine.selectedAudioTrack?.id })
+        XCTAssertEqual(alternate.trackNumber, originalAlternate.trackNumber)
+        engine.selectAudioTrack(alternate)
+        let switchDeadline = ContinuousClock.now + .seconds(5)
+        while engine.selectedAudioTrack?.id != alternate.id, engine.playbackError == nil, ContinuousClock.now < switchDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertNil(engine.playbackError)
+        XCTAssertNil(engine.audioTrackSelectionError)
+        XCTAssertEqual(engine.currentURL, replacement)
+        XCTAssertEqual(engine.selectedAudioTrack?.id, alternate.id)
+        XCTAssertEqual(engine.nativePipeline.currentTime, 0.3, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
     func testAudioOnlyMatroskaPlaysNativelyWithoutMetalThroughEOF() async throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathExtension("mka")
@@ -567,6 +628,20 @@ final class FramesTests: XCTestCase {
         engine.onPlaybackEnded = { completionCount += 1 }
         engine.play()
         XCTAssertTrue(engine.isPlaying)
+        let frameStep = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: ".", charactersIgnoringModifiers: ".",
+            isARepeat: false, keyCode: 47
+        ))
+        XCTAssertTrue(KeyboardHandler.handleKeyEvent(frameStep, engine: engine) === frameStep)
+        let snapshot = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "s", charactersIgnoringModifiers: "s",
+            isARepeat: false, keyCode: 1
+        ))
+        XCTAssertTrue(KeyboardHandler.handleKeyEvent(snapshot, engine: engine) === snapshot)
+        engine.stepFrame(forward: true)
+        XCTAssertTrue(engine.isPlaying, "A video-only command must not pause an audio file")
         let playbackDeadline = ContinuousClock.now + .seconds(5)
         var advancedBeforeEnd = false
         while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < playbackDeadline {
@@ -583,6 +658,526 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(engine.currentTime, engine.duration, accuracy: 0.001)
         XCTAssertFalse(engine.isPlaying)
         XCTAssertNil(engine.nativePipeline.renderer)
+    }
+
+    func testAudioOnlyOpusMatroskaDecodesAndPlaysThroughEOF() async throws {
+        // 600 ms of mono 48 kHz Opus, encoded from a 440 Hz tone using libopus.
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-mono.mka")
+        let demuxer = try MatroskaDemuxer(url: fixture)
+        defer { demuxer.close() }
+        let track = try XCTUnwrap(demuxer.audioTracks.first)
+        XCTAssertEqual(track.codecID, "A_OPUS")
+        XCTAssertEqual(track.codecDelayNs, 6_500_000)
+        XCTAssertEqual(track.seekPreRollNs, 80_000_000)
+        let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+        var heardSignal = false
+        var decodedFrameCounts: [Int] = []
+        for _ in 0..<5 {
+            let packet = try XCTUnwrap(try demuxer.nextPacket())
+            guard let pcm = decoder.decode(packet: packet), let samples = pcm.floatChannelData?[0] else {
+                continue
+            }
+            decodedFrameCounts.append(Int(pcm.frameLength))
+            heardSignal = heardSignal || UnsafeBufferPointer(start: samples, count: Int(pcm.frameLength))
+                .contains { abs($0) > 0.01 }
+        }
+        // The platform converter can return fewer frames for the first packet.
+        // Keep the steady-state packet size independent of that startup behavior.
+        let firstDecodedCount = try XCTUnwrap(decodedFrameCounts.first)
+        XCTAssertTrue((1...960).contains(firstDecodedCount))
+        XCTAssertEqual(Array(decodedFrameCounts.dropFirst()), [960, 960, 960, 960])
+        XCTAssertTrue(heardSignal, "The Opus stream must decode to non-silent PCM")
+
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        var completionCount = 0
+        engine.onPlaybackEnded = { completionCount += 1 }
+        engine.loadMedia(from: fixture, autoPlay: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        var advancedBeforeEnd = false
+        while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+            if engine.currentTime > 0.05, engine.currentTime < engine.duration {
+                advancedBeforeEnd = true
+            }
+        }
+
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertTrue(engine.isAudioOnly)
+        XCTAssertNil(engine.nativePipeline.renderer)
+        XCTAssertEqual(engine.duration, 0.6, accuracy: 0.001)
+        XCTAssertTrue(advancedBeforeEnd)
+        XCTAssertTrue(engine.nativePipeline.isDemuxerEOF)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(engine.currentTime, engine.duration, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testCoreAudioOpusImpulseAlignsAfterStartupTrim() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.mka")
+        let demuxer = try MatroskaDemuxer(url: fixture)
+        defer { demuxer.close() }
+        let track = try XCTUnwrap(demuxer.audioTracks.first)
+        let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+        var frames = 0
+        var peakIndex = 0
+        var peak: Float = 0
+        while let packet = try demuxer.nextPacket() {
+            guard let pcm = decoder.decode(packet: packet), let pts = decoder.presentationTime(for: packet, trimming: pcm),
+                  let samples = pcm.floatChannelData?[0] else {
+                continue
+            }
+            XCTAssertEqual(pts, Double(frames) / 48_000, accuracy: 1 / 48_000.0)
+            for index in 0..<Int(pcm.frameLength) where abs(samples[index]) > peak {
+                peak = abs(samples[index])
+                peakIndex = frames + index
+            }
+            frames += Int(pcm.frameLength)
+        }
+        XCTAssertEqual(frames, 28_800)
+        XCTAssertGreaterThan(peak, 0.4)
+        XCTAssertEqual(peakIndex, 5_376, "The first audible sample must account for the full container delay")
+    }
+
+    func testMatroskaOpusSeekDecodesPrerollWithoutPresentingIt() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.mka")
+        let demuxer = try MatroskaDemuxer(url: fixture)
+        defer { demuxer.close() }
+        let track = try XCTUnwrap(demuxer.audioTracks.first)
+        let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+        XCTAssertEqual(track.seekPreRollNs, 80_000_000)
+
+        let rate = 48_000.0
+        for target in [0.107, 0.437] {
+            decoder.reset()
+            demuxer.seek(to: target, audioTrackNumber: track.trackNumber)
+            var packet = try demuxer.nextPacket()
+            let first = try XCTUnwrap(packet)
+            XCTAssertLessThanOrEqual(first.pts - 0.0065, target - 0.08)
+            if target > 0.4 { XCTAssertGreaterThan(first.pts, 0) }
+
+            var frames = 0
+            var peak: Float = 0
+            var peakIndex = 0
+            while let current = packet {
+                packet = try demuxer.nextPacket()
+                guard let pcm = decoder.decode(packet: current),
+                      let pts = decoder.presentationTime(for: current, trimming: pcm),
+                      let trimmedPTS = AudioEngineBridge.trimPreroll(pcm, pts: pts, minimumPTS: target),
+                      let samples = pcm.floatChannelData?[0] else { continue }
+                XCTAssertEqual(trimmedPTS, target + Double(frames) / rate, accuracy: 1 / rate)
+                for index in 0..<Int(pcm.frameLength) where abs(samples[index]) > peak {
+                    peak = abs(samples[index])
+                    peakIndex = frames + index
+                }
+                frames += Int(pcm.frameLength)
+            }
+
+            XCTAssertEqual(frames, Int(((0.6 - target) * rate).rounded()))
+            if target < 0.2 {
+                XCTAssertGreaterThan(peak, 0.4)
+                XCTAssertEqual(peakIndex, 240)
+            }
+        }
+    }
+
+    func testMatroskaVideoAndOpusResumeAfterPausedSeekAndLiveScrub() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-h264.mkv")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        pipeline.prepareRenderer()
+        pipeline.updatePreviewPowerPolicy(lowPowerMode: true, thermalState: .nominal)
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        guard loaded else { return }
+        XCTAssertEqual(pipeline.demuxedAudioTracks.first?.codecID, "A_OPUS")
+
+        pipeline.seek(to: 0.17)
+        let previewDeadline = ContinuousClock.now + .seconds(3)
+        while pipeline.renderer?.currentBuffer == nil, ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(pipeline.renderer?.currentBuffer)
+
+        var completions = 0
+        let duration = pipeline.duration
+        XCTAssertEqual(duration, 0.6, accuracy: 0.001)
+        pipeline.onTimeUpdate = { XCTAssertLessThanOrEqual($0, duration) }
+        pipeline.onPlaybackEnded = { completions += 1 }
+        pipeline.play()
+        let playbackDeadline = ContinuousClock.now + .seconds(3)
+        while pipeline.currentTime < 0.22, ContinuousClock.now < playbackDeadline {
+            _ = pipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThanOrEqual(pipeline.currentTime, 0.22)
+        XCTAssertEqual(completions, 0)
+
+        pipeline.seek(to: 0.36, isScrubbing: true)
+        pipeline.seek(to: 0.40, isScrubbing: true)
+        pipeline.endScrubbing()
+        let endDeadline = ContinuousClock.now + .seconds(3)
+        var frameAfterScrub = false
+        var audioAfterScrub = false
+        while completions == 0, ContinuousClock.now < endDeadline {
+            audioAfterScrub = audioAfterScrub || pipeline.audioOutputTime > 0.42
+            if let frame = pipeline.nextFrameForDisplay(),
+               let pts = (CVBufferCopyAttachment(frame, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue,
+               pts >= 0.4 {
+                frameAfterScrub = true
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(frameAfterScrub)
+        XCTAssertTrue(audioAfterScrub)
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(pipeline.currentTime, 0.6, accuracy: 0.001)
+        XCTAssertTrue(pipeline.isDemuxerEOF)
+    }
+
+    func testNativeDisplayCadenceKeepsUpWithSourceAndScreen() {
+        func cadence(_ source: Float, _ display: Float, sync: Bool = true, battery: Bool = false) -> Float {
+            NativeMetalView.presentationCadence(framesPerSecond: source, displayMaximum: display,
+                                                proMotionSync: sync, conserveBattery: battery).preferred ?? -1
+        }
+
+        XCTAssertEqual(cadence(23.976, 120), 48)
+        XCTAssertEqual(cadence(23.976, 60), 60)
+        XCTAssertEqual(cadence(23.976, 60, battery: true), 30)
+        XCTAssertEqual(cadence(23.976, 120, battery: true), 24)
+        XCTAssertEqual(cadence(60, 120, battery: true), 60)
+        XCTAssertEqual(cadence(90, 120), 120)
+        XCTAssertEqual(cadence(120, 120, battery: true), 120)
+        XCTAssertEqual(cadence(120, 120, sync: false, battery: true), 60)
+        XCTAssertEqual(cadence(120, 60), 60)
+        XCTAssertEqual(cadence(.nan, 0), 60)
+
+        let engine = VideoPlayerEngine()
+        engine.playbackRate = 2
+        // Unprobed metadata uses 60 fps, so a 2× open requests up to 120 Hz.
+        XCTAssertEqual(engine.presentationFrameRate, 120)
+    }
+
+    func testScrubPreviewCacheAdaptsWithoutLosingNormalCapacity() throws {
+        let cache = ScrubFrameCache(maxCapacity: 4)
+        var sample: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32,
+                                           kCVPixelFormatType_32BGRA, nil, &sample), kCVReturnSuccess)
+        let frame = try XCTUnwrap(sample)
+
+        for time in 0..<4 { cache.insert(buffer: frame, pts: Double(time)) }
+        cache.setPowerConstrained(true)
+        XCTAssertEqual(cache.maxCapacity, 2)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertNil(cache.getFrame(forTargetPTS: 0, tolerance: 0.001))
+        XCTAssertNotNil(cache.getFrame(forTargetPTS: 3, tolerance: 0.001))
+
+        cache.setCapacity(6)
+        cache.insert(buffer: frame, pts: 4)
+        XCTAssertEqual(cache.maxCapacity, 2)
+        XCTAssertEqual(cache.count, 2)
+        cache.setPowerConstrained(false)
+        XCTAssertEqual(cache.maxCapacity, 6)
+        cache.insert(buffer: frame, pts: 5)
+        XCTAssertEqual(cache.count, 3)
+    }
+
+    func testMatroskaDoesNotTreatOutOfBoundsElementAsEOF() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.mka")
+        var bytes = try Data(contentsOf: fixture)
+        bytes.append(contentsOf: [0xEC, 0xA0]) // Void declares 32 absent bytes.
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mka")
+        try bytes.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try MatroskaDemuxer(url: file)
+        defer { source.close() }
+        for _ in 0..<31 { XCTAssertNotNil(try source.nextPacket()) }
+        XCTAssertThrowsError(try source.nextPacket())
+    }
+
+    func testMatroskaReadRetriesSamePacketAfterTruncation() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.mka")
+        let bytes = try Data(contentsOf: fixture)
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mka")
+        try bytes.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try MatroskaDemuxer(url: file)
+        defer { source.close() }
+        let original = try XCTUnwrap(source.nextPacket())
+        source.seek(to: 0)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.truncate(atOffset: original.fileOffset + 2)
+        XCTAssertThrowsError(try source.nextPacket())
+        try writer.seek(toOffset: 0)
+        try writer.write(contentsOf: bytes)
+        let recovered = try XCTUnwrap(source.nextPacket())
+        XCTAssertEqual(recovered.pts, original.pts)
+        XCTAssertEqual(recovered.data, original.data)
+    }
+
+    func testOggOpusMatchesMatroskaSampleBoundaries() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let oggURL = fixtures.appendingPathComponent("opus-impulse.opus")
+        XCTAssertEqual(PlaybackPipeline.probeContainerType(at: oggURL), .ogg)
+        let ogg = try OggOpusDemuxer(url: oggURL)
+        let matroska = try MatroskaDemuxer(url: fixtures.appendingPathComponent("opus-impulse.mka"))
+        defer {
+            ogg.close()
+            matroska.close()
+        }
+
+        func readSamples(_ source: any MediaDemuxer, from target: Double) throws -> [Float] {
+            let track = try XCTUnwrap(source.audioTracks.first)
+            let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+            var result: [Float] = []
+            while let packet = try source.nextPacket() {
+                let pcm = try XCTUnwrap(decoder.decode(packet: packet))
+                guard let pts = decoder.presentationTime(for: packet, trimming: pcm),
+                      let trimmedPTS = AudioEngineBridge.trimPreroll(pcm, pts: pts, minimumPTS: target) else {
+                    continue
+                }
+                XCTAssertEqual(trimmedPTS, target + Double(result.count) / 48_000, accuracy: 1 / 48_000)
+                let samples = try XCTUnwrap(pcm.floatChannelData?[0])
+                result.append(contentsOf: UnsafeBufferPointer(start: samples, count: Int(pcm.frameLength)))
+            }
+            return result
+        }
+
+        XCTAssertEqual(ogg.duration, 0.6, accuracy: 1 / 48_000)
+        XCTAssertEqual(ogg.audioTracks.first?.name, "Opus Impulse")
+        XCTAssertEqual(ogg.audioTracks.first?.language, "en")
+        let baseline = try readSamples(matroska, from: 0)
+        XCTAssertEqual(baseline.count, 28_800)
+        XCTAssertTrue(try readSamples(ogg, from: 0) == baseline, "Ogg and Matroska must decode the same PCM")
+        for target in [0.107, 0.437] {
+            ogg.seek(to: target)
+            let sought = try readSamples(ogg, from: target)
+            let index = Int((target * 48_000).rounded())
+            XCTAssertEqual(sought.count, baseline.count - index)
+            if target < 0.2 {
+                let peak = sought.indices.max { abs(sought[$0]) < abs(sought[$1]) }
+                XCTAssertEqual(peak, 240)
+            }
+        }
+    }
+
+    func testOggOpusStereoChannelsAndOutputGain() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+
+        func decode(_ name: String) throws -> [[Float]] {
+            let source = try OggOpusDemuxer(url: fixtures.appendingPathComponent(name))
+            defer { source.close() }
+            let track = try XCTUnwrap(source.audioTracks.first)
+            XCTAssertEqual(track.channels, 2)
+            let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+            var samples: [[Float]] = [[], []]
+            while let packet = try source.nextPacket() {
+                let pcm = try XCTUnwrap(decoder.decode(packet: packet))
+                guard let pts = decoder.presentationTime(for: packet, trimming: pcm) else { continue }
+                XCTAssertEqual(pts, Double(samples[0].count) / 48_000, accuracy: 1 / 48_000)
+                let channels = try XCTUnwrap(pcm.floatChannelData)
+                for channel in 0..<2 {
+                    samples[channel].append(contentsOf: UnsafeBufferPointer(
+                        start: channels[channel], count: Int(pcm.frameLength)))
+                }
+            }
+            return samples
+        }
+
+        let nominal = try decode("opus-stereo.opus")
+        let attenuated = try decode("opus-stereo-gain.opus")
+        let multiplier = Float(pow(10.0, -6.0 / 20))
+        for (channel, expectedPeak) in [5_374, 18_238].enumerated() {
+            let input = nominal[channel]
+            let output = attenuated[channel]
+            XCTAssertEqual(input.count, 28_800)
+            XCTAssertEqual(output.count, input.count)
+            let peak = try XCTUnwrap(input.indices.max { abs(input[$0]) < abs(input[$1]) })
+            XCTAssertEqual(peak, expectedPeak)
+            XCTAssertGreaterThan(abs(input[peak]), 0.35)
+            XCTAssertLessThan(abs(nominal[1 - channel][peak]), 0.10)
+            let largestError = zip(input, output).map { abs($0 * multiplier - $1) }.max()
+            XCTAssertLessThan(try XCTUnwrap(largestError), 1e-6)
+        }
+    }
+
+    func testOggOpusSurroundUsesNegotiatedChannelOrder() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let layoutTags = [
+            kAudioChannelLayoutTag_Ogg_3_0, kAudioChannelLayoutTag_Ogg_4_0,
+            kAudioChannelLayoutTag_Ogg_5_0, kAudioChannelLayoutTag_Ogg_5_1,
+            kAudioChannelLayoutTag_Ogg_6_1, kAudioChannelLayoutTag_Ogg_7_1
+        ]
+        for (index, layout) in layoutTags.enumerated() {
+            let channels = index + 3
+            try verifyOggSurround(fixtures.appendingPathComponent("opus-family1-\(channels).opus"),
+                                  channels: channels, layout: layout)
+        }
+    }
+
+    private func verifyOggSurround(_ fixture: URL, channels: Int, layout: AudioChannelLayoutTag) throws {
+        let source = try OggOpusDemuxer(url: fixture)
+        defer { source.close() }
+        let track = try XCTUnwrap(source.audioTracks.first)
+        let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+        XCTAssertEqual(decoder.outputFormat.channelLayout?.layoutTag, layout, fixture.lastPathComponent)
+        let bridge = try XCTUnwrap(AudioEngineBridge(track: track))
+        XCTAssertEqual(bridge.outputFormat, decoder.outputFormat)
+
+        var signals = Array(repeating: [Float](), count: channels)
+        while let packet = try source.nextPacket() {
+            let pcm = try XCTUnwrap(decoder.decode(packet: packet))
+            guard let pts = decoder.presentationTime(for: packet, trimming: pcm) else { continue }
+            XCTAssertEqual(pts, Double(signals[0].count) / 48_000, accuracy: 1 / 48_000)
+            let planes = try XCTUnwrap(pcm.floatChannelData)
+            for channel in signals.indices {
+                signals[channel].append(contentsOf: UnsafeBufferPointer(
+                    start: planes[channel], count: Int(pcm.frameLength)))
+            }
+        }
+
+        for (channel, signal) in signals.enumerated() {
+            XCTAssertEqual(signal.count, 11_208)
+            // Compare a stationary 200 ms section. Each test frequency completes
+            // a whole number of cycles in this window.
+            let scores = (0..<channels).map { tone -> Double in
+                let radiansPerSample = 2 * Double.pi * Double(40 + 10 * tone) / 48_000
+                var cosine = 0.0
+                var sine = 0.0
+                for (i, sample) in signal.dropFirst(1_000).prefix(9_600).enumerated() {
+                    cosine += Double(sample) * cos(Double(i) * radiansPerSample)
+                    sine += Double(sample) * sin(Double(i) * radiansPerSample)
+                }
+                return hypot(cosine, sine)
+            }
+            XCTAssertEqual(scores.indices.max { scores[$0] < scores[$1] }, channel, fixture.lastPathComponent)
+            XCTAssertGreaterThan(scores[channel], 100)
+        }
+    }
+
+    func testOggOpusRejectsCorruptedAudioPage() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.opus")
+        var data = try Data(contentsOf: fixture)
+        var offset = 0
+        // Walk past the headers and first four audio pages to reach an interior page.
+        for _ in 0..<6 {
+            let laceCount = Int(data[offset + 26])
+            let laces = data[(offset + 27)..<(offset + 27 + laceCount)]
+            offset += 27 + laceCount + laces.reduce(0) { $0 + Int($1) }
+        }
+        data[offset + 27 + Int(data[offset + 26])] ^= 1
+        let damaged = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("opus")
+        try data.write(to: damaged)
+        defer { try? FileManager.default.removeItem(at: damaged) }
+        XCTAssertThrowsError(try {
+            let source = try OggOpusDemuxer(url: damaged)
+            defer { source.close() }
+            while try source.nextPacket() != nil {}
+        }())
+    }
+
+    func testOggOpusFarSeekUsesPageProbes() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.opus")
+        let original = try Data(contentsOf: fixture)
+        var offset = 0
+        for _ in 0..<3 {
+            let count = Int(original[offset + 26])
+            let laces = original[(offset + 27)..<(offset + 27 + count)]
+            offset += 27 + count + laces.reduce(0) { $0 + Int($1) }
+        }
+
+        var stream = Data(original.prefix(offset))
+        let serial = Array(original[14..<18])
+        func littleEndian<T: FixedWidthInteger>(_ number: T) -> [UInt8] {
+            withUnsafeBytes(of: number.littleEndian) { Array($0) }
+        }
+        for index in 1...8_000 {
+            var page = Array("OggS".utf8)
+            page.append(contentsOf: [0, index == 8_000 ? 4 : 0])
+            page.append(contentsOf: littleEndian(UInt64(index) * 960))
+            page.append(contentsOf: serial)
+            page.append(contentsOf: littleEndian(UInt32(index + 2)))
+            page.append(contentsOf: [0, 0, 0, 0, 1, 3, 0xf8, 0xff, 0xfe])
+            var checksum: UInt32 = 0
+            for byte in page {
+                checksum ^= UInt32(byte) << 24
+                for _ in 0..<8 {
+                    checksum = (checksum << 1) ^ (checksum & 0x8000_0000 == 0 ? 0 : 0x04c1_1db7)
+                }
+            }
+            page.replaceSubrange(22..<26, with: littleEndian(checksum))
+            stream.append(contentsOf: page)
+        }
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("opus")
+        try stream.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let source = try OggOpusDemuxer(url: file)
+        defer { source.close() }
+        let target = source.duration - 3
+        source.seek(to: target)
+        let packet = try XCTUnwrap(source.nextPacket())
+        XCTAssertGreaterThan(packet.pts, target - 60, "A far seek must avoid scanning from the beginning")
+        XCTAssertLessThanOrEqual(packet.pts - 0.0065, target - 0.08)
+
+        // Open a second cursor before truncation so it has validated the tail.
+        let interrupted = try OggOpusDemuxer(url: file)
+        defer { interrupted.close() }
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        let truncatedLength = 150_000
+        try writer.truncate(atOffset: UInt64(truncatedLength))
+        var delivered = 0
+        XCTAssertThrowsError(try {
+            while try interrupted.nextPacket() != nil { delivered += 1 }
+        }())
+        XCTAssertGreaterThan(delivered, 0)
+        XCTAssertLessThan(delivered, 8_000)
+
+        try writer.seek(toOffset: UInt64(truncatedLength))
+        try writer.write(contentsOf: stream.suffix(from: truncatedLength))
+        let recovered = try XCTUnwrap(interrupted.nextPacket())
+        XCTAssertEqual(recovered.pts, Double(delivered) * 0.02, accuracy: 0.000_001)
+    }
+
+    func testOggOpusNativeOpenAndPlaybackThroughEOF() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-impulse.opus")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        guard loaded else { return }
+        XCTAssertEqual(pipeline.demuxedAudioTracks.first?.codecID, "A_OPUS")
+        var completions = 0
+        pipeline.onPlaybackEnded = { completions += 1 }
+        pipeline.seek(to: 0.107)
+        pipeline.play()
+        let deadline = ContinuousClock.now + .seconds(4)
+        while completions == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(pipeline.currentTime, 0.6, accuracy: 1 / 48_000)
+        XCTAssertTrue(pipeline.isDemuxerEOF)
     }
 
     private func makeAudioOnlyMatroska() -> Data {
@@ -788,6 +1383,28 @@ final class FramesTests: XCTestCase {
         canvas.flushDirectDisplay(removingDisplayedImage: true)
         canvas.presentDirectHardwareBuffer(try frame(luma: 160))
         try await waitForLuma(160)
+
+        window.orderOut(nil)
+        let hideDeadline = ContinuousClock.now + .seconds(1)
+        while canvas.isVideoPresentationVisible && ContinuousClock.now < hideDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(canvas.isVideoPresentationVisible)
+        // The retained frame can change while the presentation surface is hidden.
+        canvas.renderer?.setBufferForDisplay(try frame(luma: 96))
+        XCTAssertEqual(displayedLuma(), 160)
+        window.orderFrontRegardless()
+        let revealDeadline = ContinuousClock.now + .seconds(1)
+        while !canvas.isVideoPresentationVisible && ContinuousClock.now < revealDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try XCTSkipUnless(canvas.isVideoPresentationVisible, "This test requires the window to become visible again.")
+        try await waitForLuma(96)
+
+        canvas.setPlaybackState(isPlaying: true, frameRate: 30)
+        canvas.renderer?.setBufferForDisplay(try frame(luma: 128))
+        canvas.setPlaybackState(isPlaying: false, frameRate: 30)
+        try await waitForLuma(128)
 
         let synchronizer = AVSampleBufferRenderSynchronizer()
         let independentLayer = AVSampleBufferDisplayLayer()
@@ -1437,6 +2054,403 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(buffers.count, 0)
     }
 
+    func testHiddenNativeVideoSuspendsAndResumesFromAudioPosition() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        guard loaded else { return }
+        let mainSurface = NSObject()
+        let pictureInPictureSurface = NSObject()
+        pipeline.setVideoSurface(ObjectIdentifier(mainSurface), visible: true)
+        pipeline.setVideoSurface(ObjectIdentifier(pictureInPictureSurface), visible: true)
+        pipeline.play()
+        pipeline.setVideoSurface(ObjectIdentifier(mainSurface), visible: false)
+
+        let visibleUntil = ContinuousClock.now + .milliseconds(1_100)
+        while ContinuousClock.now < visibleUntil {
+            _ = pipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(pipeline.isVideoDecodeSuspended)
+
+        pipeline.setVideoSurface(ObjectIdentifier(pictureInPictureSurface), visible: false)
+        let hiddenUntil = ContinuousClock.now + .seconds(2)
+        let beforeHide = pipeline.audioOutputTime
+        while !pipeline.isVideoDecodeSuspended, ContinuousClock.now < hiddenUntil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pipeline.isVideoDecodeSuspended)
+        XCTAssertEqual(pipeline.frameQueue.count, 0)
+        XCTAssertGreaterThan(pipeline.audioOutputTime, beforeHide + 0.5)
+        let audioGeneration = try XCTUnwrap(pipeline.audioOutputGeneration)
+        pipeline.pause()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(pipeline.state, .paused)
+        XCTAssertTrue(pipeline.isVideoDecodeSuspended)
+        pipeline.play()
+        let audioPosition = pipeline.audioOutputTime
+        pipeline.setVideoSurface(ObjectIdentifier(mainSurface), visible: true)
+        var framePTS: Double?
+        let revealDeadline = ContinuousClock.now + .seconds(2)
+        while (framePTS == nil || pipeline.audioOutputTime < audioPosition + 0.08),
+              ContinuousClock.now < revealDeadline {
+            XCTAssertEqual(pipeline.audioOutputGeneration, audioGeneration)
+            if let frame = pipeline.nextFrameForDisplay(),
+               let pts = (CVBufferCopyAttachment(frame, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue,
+               pts >= audioPosition - 0.12 {
+                framePTS = pts
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(framePTS)
+        XCTAssertFalse(pipeline.isVideoDecodeSuspended)
+        XCTAssertGreaterThanOrEqual(pipeline.audioOutputTime, audioPosition + 0.08)
+        XCTAssertEqual(pipeline.audioOutputGeneration, audioGeneration)
+    }
+
+    func testFeederCursorKeepsUnreadOutputAcrossWorkerReplacement() {
+        let cursor = PlaybackFeederCursor()
+        var reads = 0
+        func read() -> DemuxedPacket? {
+            reads += 1
+            guard reads <= 2 else { return nil }
+            return DemuxedPacket(trackNumber: 1, pts: Double(reads), dts: Double(reads),
+                                 isKeyframe: true, data: Data([UInt8(reads)]))
+        }
+
+        XCTAssertEqual(cursor.peek(read: read)?.data, Data([1]))
+        // A blocked or cancelled worker leaves the staged packet for its replacement.
+        XCTAssertEqual(cursor.peek(read: read)?.data, Data([1]))
+        XCTAssertEqual(reads, 1)
+        cursor.consume()
+        XCTAssertEqual(cursor.peek(read: read)?.data, Data([2]))
+        cursor.recordVideoEnd(3)
+        cursor.recordVideoEnd(2)
+        XCTAssertEqual(cursor.videoEndPTS, 3)
+        cursor.resetForSeek()
+        XCTAssertEqual(cursor.videoEndPTS, 0)
+        XCTAssertNil(cursor.peek(read: read))
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testFeederCursorPreservesPartiallyConsumedVideoPreroll() {
+        let cursor = PlaybackFeederCursor()
+        for index in 0..<5 {
+            cursor.recordVideoPacket(DemuxedPacket(
+                trackNumber: 1, pts: Double(index), dts: Double(index),
+                isKeyframe: index == 0 || index == 3, data: Data([UInt8(index)])
+            ))
+        }
+        XCTAssertTrue(cursor.beginVideoPreroll(at: 2))
+        XCTAssertEqual(cursor.nextVideoPrerollPacket()?.pts, 0)
+        // A replacement feeder uses this same cursor instead of rebuilding preroll.
+        XCTAssertTrue(cursor.hasVideoPreroll)
+        XCTAssertEqual(cursor.nextVideoPrerollPacket()?.pts, 1)
+        cursor.resetForSeek()
+        XCTAssertFalse(cursor.hasVideoPreroll)
+        XCTAssertFalse(cursor.beginVideoPreroll(at: 2))
+    }
+
+    func testHiddenVideoHistoryRetainsOnlyCompleteKeyframeSuffixes() throws {
+        var history = HiddenVideoPacketHistory()
+        func packet(_ time: Int, isKeyframe: Bool, bytes: Int = 1) -> DemuxedPacket {
+            DemuxedPacket(trackNumber: 1, pts: Double(time), dts: Double(time), isKeyframe: isKeyframe,
+                          data: Data(count: bytes))
+        }
+        history.append(packet(0, isKeyframe: false))
+        XCTAssertNil(history.packetsForRestore(at: 0))
+        for index in 1...200 {
+            history.append(packet(index, isKeyframe: index % 25 == 1))
+        }
+        XCTAssertNil(history.packetsForRestore(at: 10))
+        let tail = try XCTUnwrap(history.packetsForRestore(at: 179))
+        XCTAssertEqual(tail.map(\.pts), (176...200).map(Double.init))
+
+        history.append(packet(201, isKeyframe: false, bytes: 8 * 1024 * 1024 + 1))
+        history.append(packet(202, isKeyframe: false))
+        XCTAssertNil(history.packetsForRestore(at: 202))
+        history.append(packet(203, isKeyframe: true))
+        XCTAssertEqual(history.packetsForRestore(at: 203)?.first?.pts, 203)
+    }
+
+    func testHiddenNativeVideoHonorsTailAfterAudioEnds() async throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let asset = AVURLAsset(url: source)
+        let composition = AVMutableComposition()
+        for kind in [AVMediaType.video, .audio] {
+            let tracks = try await asset.loadTracks(withMediaType: kind)
+            let track = try XCTUnwrap(tracks.first)
+            let target = try XCTUnwrap(composition.addMutableTrack(withMediaType: kind,
+                                                                  preferredTrackID: kCMPersistentTrackID_Invalid))
+            let range = try await track.load(.timeRange)
+            let length = kind == .audio ? CMTime(seconds: 0.4, preferredTimescale: 48_000) : range.duration
+            try target.insertTimeRange(CMTimeRange(start: range.start, duration: length), of: track, at: .zero)
+        }
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        try await exporter.export(to: file, as: .mov)
+
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: file)
+        XCTAssertTrue(loaded)
+        guard loaded else { return }
+        pipeline.setVideoSurface(ObjectIdentifier(pipeline), visible: false)
+        var ended: ContinuousClock.Instant?
+        pipeline.onPlaybackEnded = { ended = .now }
+        let started = ContinuousClock.now
+        pipeline.play()
+        var suspended = false
+        while ended == nil, ContinuousClock.now < started + .seconds(7) {
+            suspended = suspended || pipeline.isVideoDecodeSuspended
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(suspended)
+        XCTAssertGreaterThan(pipeline.duration, 3.4)
+        XCTAssertGreaterThanOrEqual(started.duration(to: try XCTUnwrap(ended)), .milliseconds(3_400))
+    }
+
+    func testInterruptedNativeReadRetriesAfterFileReturns() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        try FileManager.default.copyItem(at: fixture, to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.volume = 0.42
+        engine.playbackRate = 1.25
+        engine.loadMedia(from: file, initialSeekTime: 0.65, autoPlay: true)
+        let loadDeadline = ContinuousClock.now + .seconds(4)
+        while engine.currentTime < 0.80, engine.playbackError == nil, ContinuousClock.now < loadDeadline {
+            _ = engine.nativePipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertGreaterThanOrEqual(engine.currentTime, 0.80)
+        let audioTrack = try XCTUnwrap(engine.selectedAudioTrack?.trackNumber)
+        let subtitle = SubtitleTrack(id: "test-external", title: "External", isExternal: true)
+        engine.availableSubtitleTracks.append(subtitle)
+        engine.selectSubtitleTrack(subtitle)
+
+        engine.nativePipeline.failAfterReadInterruption("Test read interruption.")
+        let resumePosition = engine.currentTime
+        XCTAssertTrue(engine.canRetryInterruptedRead)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertGreaterThanOrEqual(resumePosition, 0.80)
+        try FileManager.default.removeItem(at: file)
+
+        engine.retryInterruptedRead()
+        let missingDeadline = ContinuousClock.now + .seconds(4)
+        while engine.playbackError == nil, ContinuousClock.now < missingDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(engine.canRetryInterruptedRead)
+
+        try FileManager.default.copyItem(at: fixture, to: file)
+        engine.retryInterruptedRead()
+        let recoveryDeadline = ContinuousClock.now + .seconds(4)
+        while engine.currentTime < resumePosition + 0.10, engine.playbackError == nil,
+              ContinuousClock.now < recoveryDeadline {
+            _ = engine.nativePipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertFalse(engine.canRetryInterruptedRead)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertGreaterThanOrEqual(engine.currentTime, resumePosition + 0.10)
+        XCTAssertEqual(engine.selectedAudioTrack?.trackNumber, audioTrack)
+        XCTAssertEqual(engine.selectedSubtitleTrack.id, subtitle.id)
+        XCTAssertEqual(engine.volume, 0.42)
+        XCTAssertEqual(engine.playbackRate, 1.25)
+    }
+
+    func testNativeSleepWakeRestoresPositionAndHonorsExplicitPause() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: fixture, initialSeekTime: 0.65, autoPlay: true)
+        let playDeadline = ContinuousClock.now + .seconds(4)
+        while engine.currentTime < 0.80, engine.playbackError == nil, ContinuousClock.now < playDeadline {
+            _ = engine.nativePipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertGreaterThanOrEqual(engine.currentTime, 0.80)
+
+        engine.suspendPlaybackForSystemSleep()
+        engine.suspendPlaybackForSystemSleep()
+        let pausedAt = engine.currentTime
+        XCTAssertFalse(engine.isPlaying)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(engine.currentTime, pausedAt, accuracy: 0.001)
+        engine.resumePlaybackAfterSystemWake()
+        engine.resumePlaybackAfterSystemWake()
+        XCTAssertTrue(engine.isPlaying)
+        XCTAssertEqual(engine.currentTime, pausedAt, accuracy: 0.05)
+
+        let wakeDeadline = ContinuousClock.now + .seconds(3)
+        while engine.currentTime < pausedAt + 0.15, ContinuousClock.now < wakeDeadline {
+            _ = engine.nativePipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(engine.currentTime, pausedAt + 0.15)
+
+        engine.suspendPlaybackForSystemSleep()
+        engine.pause()
+        engine.resumePlaybackAfterSystemWake()
+        XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testWorkspaceSleepWakeRestoresAVPlayerPlayback() async throws {
+        let key = "FRAMES_EXPERIMENT_SYSTEM_PLAYER"
+        let previous = ProcessInfo.processInfo.environment[key]
+        setenv(key, "1", 1)
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: fixture, initialSeekTime: 0.65, autoPlay: true)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !(engine.player.currentTime().seconds >= 0.80),
+              engine.playbackError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertFalse(engine.isNativePipelineActive)
+        XCTAssertGreaterThanOrEqual(engine.player.currentTime().seconds, 0.80)
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        let pausedAt = engine.player.currentTime().seconds
+        XCTAssertEqual(engine.player.rate, 0)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(engine.player.currentTime().seconds, pausedAt, accuracy: 0.03)
+
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        let wakeDeadline = ContinuousClock.now + .seconds(3)
+        while !(engine.player.currentTime().seconds >= pausedAt + 0.15), ContinuousClock.now < wakeDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(engine.player.currentTime().seconds, pausedAt + 0.15)
+    }
+
+    func testSystemSleepWakeDoesNotAutoplayReplacementMedia() async throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+
+        engine.loadMedia(from: fixtures.appendingPathComponent("stereo-pcm.mov"), autoPlay: true)
+        engine.suspendPlaybackForSystemSleep()
+        let replacement = fixtures.appendingPathComponent("audio-tail.mov")
+        engine.loadMedia(from: replacement, initialSeekTime: 0.5, autoPlay: false)
+        engine.resumePlaybackAfterSystemWake()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while engine.duration <= 0, engine.playbackError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertGreaterThan(engine.duration, 0)
+        XCTAssertEqual(engine.currentURL, replacement)
+        XCTAssertEqual(engine.currentTime, 0.5, accuracy: 0.001)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
+    func testNativeAudioConfigurationRecoveryPreservesPlaybackIntent() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/stereo-pcm.mov")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        guard loaded else { return }
+
+        pipeline.seek(to: 0.65)
+        pipeline.recoverAudioOutputConfiguration()
+        XCTAssertEqual(pipeline.state, .paused)
+        XCTAssertEqual(pipeline.currentTime, 0.65, accuracy: 0.001)
+
+        pipeline.play()
+        var deadline = ContinuousClock.now + .seconds(3)
+        while pipeline.audioOutputTime < 0.80, ContinuousClock.now < deadline {
+            _ = pipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(pipeline.audioOutputTime, 0.80)
+        let resumeTime = pipeline.currentTime
+
+        pipeline.recoverAudioOutputConfiguration()
+        XCTAssertEqual(pipeline.state, .playing)
+        XCTAssertEqual(pipeline.currentTime, resumeTime, accuracy: 0.001)
+
+        deadline = ContinuousClock.now + .seconds(3)
+        while pipeline.audioOutputTime < resumeTime + 0.15, ContinuousClock.now < deadline {
+            _ = pipeline.nextFrameForDisplay()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(pipeline.audioOutputTime, resumeTime + 0.15)
+    }
+
+    func testFrameQueueUsesUHDMain10SurfaceSizeForFeederHeadroom() throws {
+        var pixelBuffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+        XCTAssertEqual(CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                           attributes, &pixelBuffer), kCVReturnSuccess)
+        let surface = try XCTUnwrap(pixelBuffer)
+        let queue = FrameQueue(maxCount: 18)
+        let bytes = CVPixelBufferGetDataSize(surface)
+        guard bytes > 0 else { return XCTFail("Missing surface size") }
+        let limit = max(4, 128 * 1024 * 1024 / bytes)
+        XCTAssertLessThan(limit, queue.maxCount)
+        for index in 0..<limit {
+            queue.enqueue(.init(pixelBuffer: surface, pts: Double(index) / 30, duration: 1.0 / 30))
+            XCTAssertEqual(queue.feederHeadroom, limit - index - 1)
+        }
+        XCTAssertNotNil(queue.dequeueNext(forMasterClock: 0))
+        XCTAssertEqual(queue.feederHeadroom, 1)
+        queue.reset(forSeek: 0)
+        XCTAssertEqual(queue.feederHeadroom, queue.maxCount)
+    }
+
+    func testFrameQueueRejectsLatePicturesUntilTimelineResets() throws {
+        let queue = FrameQueue()
+        var pixelBuffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixelBuffer)
+        func enqueue(_ pts: Double) {
+            queue.enqueue(.init(pixelBuffer: buffer, pts: pts, duration: 0.016))
+        }
+
+        enqueue(0.066)
+        enqueue(0.066)
+        XCTAssertEqual(queue.dequeueNext(forMasterClock: 0.066)?.pts, 0.066)
+        XCTAssertNil(queue.dequeueNext(forMasterClock: 0.066))
+        enqueue(0.05)
+        enqueue(0.066)
+        XCTAssertNil(queue.dequeueNext(forMasterClock: 0.08))
+
+        enqueue(0.10)
+        enqueue(0.083)
+        XCTAssertEqual(queue.dequeueNext(forMasterClock: 0.083)?.pts, 0.083)
+        XCTAssertEqual(queue.dequeueNext(forMasterClock: 0.10)?.pts, 0.10)
+
+        queue.reset(forSeek: 0.05)
+        enqueue(0.05)
+        XCTAssertEqual(queue.dequeueNext(forMasterClock: 0.05)?.pts, 0.05)
+    }
+
     func testNativeStereoPCMPlaybackDeliversVideoAndDrainsAudio() async throws {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/stereo-pcm.mov")
@@ -1467,6 +2481,290 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(lastVideoPTS, 3.6, accuracy: 0.1)
         let ended = try XCTUnwrap(endedAt)
         XCTAssertGreaterThanOrEqual(started.duration(to: ended), .milliseconds(3_800))
+    }
+
+    func testMJPEGAVIPlaysNativeVideoAndPCMThroughEOF() async throws {
+        try await verifyMJPEGAVIPlayback(fixtureName: "mjpeg-pcm.avi", bitDepth: 16)
+    }
+
+    func testMJPEGAVIPlaysUnsignedEightBitPCMThroughEOF() async throws {
+        let fixtureName = "mjpeg-pcm8.avi"
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures").appendingPathComponent(fixtureName)
+        let demuxer = try AVIDemuxer(url: fixture)
+        defer { demuxer.close() }
+        let track = try XCTUnwrap(demuxer.audioTracks.first)
+        let decoder = try XCTUnwrap(NativeAudioDecoder(track: track))
+        _ = try XCTUnwrap(demuxer.nextPacket()) // JPEG precedes the first PCM block.
+        let packet = try XCTUnwrap(demuxer.nextPacket())
+        XCTAssertEqual(packet.trackNumber, track.trackNumber)
+        let pcm = try XCTUnwrap(decoder.decode(packet: packet))
+        XCTAssertEqual(pcm.frameLength, 4_000)
+        let samples = try XCTUnwrap(pcm.floatChannelData)[0]
+        XCTAssertEqual(samples[0], 0, accuracy: 0.001)
+        XCTAssertEqual(samples[27], 100.0 / 128.0, accuracy: 0.001)
+        XCTAssertEqual(samples[82], -100.0 / 128.0, accuracy: 0.001)
+
+        try await verifyMJPEGAVIPlayback(fixtureName: fixtureName, bitDepth: 8)
+    }
+
+    func testMatroskaRecoversVideoAndAutoplayWithUnsupportedAudio() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/opus-h264.mkv")
+        var bytes = try Data(contentsOf: fixture)
+        let opus = try XCTUnwrap(bytes.range(of: Data("A_OPUS".utf8)))
+        bytes.replaceSubrange(opus, with: Data("A_TEST".utf8))
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mkv")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try bytes.write(to: file)
+
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: file, autoPlay: true)
+        var lastPTS = -1.0
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !engine.hasEnded && engine.playbackError == nil && ContinuousClock.now < deadline {
+            if let pixel = engine.nativePipeline.nextFrameForDisplay(),
+               let time = (CVBufferCopyAttachment(pixel, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue {
+                lastPTS = time
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertEqual(engine.availableAudioTracks.count, 1)
+        XCTAssertNil(engine.selectedAudioTrack)
+        XCTAssertTrue(engine.videoOnlyPlaybackNotice?.contains("without sound") == true)
+        XCTAssertEqual(lastPTS, 0.5, accuracy: 0.001)
+    }
+
+    func testMJPEGAVIRecoversVideoWhenNeitherPlayerCanDecodeAudio() async throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/mjpeg-pcm.avi")
+        var bytes = try Data(contentsOf: source)
+        let pcmHeader = Data("strf".utf8) + Data([16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xbb, 0, 0])
+        let header = try XCTUnwrap(bytes.range(of: pcmHeader))
+        let tag = header.lowerBound + 8
+        bytes.replaceSubrange(tag..<(tag + 2), with: [0xff, 0x7f])
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("avi")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try bytes.write(to: file)
+
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: file, initialSeekTime: 0.25, autoPlay: false)
+        let readyDeadline = ContinuousClock.now + .seconds(8)
+        while (engine.audioTrackSelectionError == nil || abs(engine.currentTime - 0.25) > 0.01),
+              engine.playbackError == nil, ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.currentTime, 0.25, accuracy: 0.01)
+        XCTAssertNil(engine.selectedAudioTrack)
+        XCTAssertNil(engine.nativePipeline.activeAudioTrackNumber)
+        XCTAssertTrue(engine.videoOnlyPlaybackNotice?.contains("without sound") == true)
+
+        engine.play()
+        var lastPTS = -1.0
+        let playbackDeadline = ContinuousClock.now + .seconds(5)
+        while !engine.hasEnded && engine.playbackError == nil && ContinuousClock.now < playbackDeadline {
+            if let pixel = engine.nativePipeline.nextFrameForDisplay(),
+               let time = (CVBufferCopyAttachment(pixel, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue {
+                lastPTS = time
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(lastPTS, 11.0 / 12, accuracy: 0.001)
+
+        engine.loadMedia(from: source, autoPlay: false)
+        XCTAssertNil(engine.audioTrackSelectionError)
+        let replacementDeadline = ContinuousClock.now + .seconds(5)
+        while engine.selectedAudioTrack == nil && engine.playbackError == nil &&
+              ContinuousClock.now < replacementDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertNotNil(engine.selectedAudioTrack)
+        XCTAssertNil(engine.audioTrackSelectionError)
+        XCTAssertNil(engine.videoOnlyPlaybackNotice)
+    }
+
+    func testMJPEGAVIUsesPCMWhenThePreferredAudioCodecIsUnsupported() async throws {
+        try await verifyMJPEGAVIPlayback(fixtureName: "mjpeg-audio-alternate.avi", bitDepth: 16,
+                                         expectedAudioTracks: 2)
+    }
+
+    private func verifyMJPEGAVIPlayback(fixtureName: String, bitDepth: Int, expectedAudioTracks: Int = 1) async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures").appendingPathComponent(fixtureName)
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: fixture, autoPlay: false)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while engine.availableAudioTracks.isEmpty && engine.playbackError == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertNil(engine.videoOnlyPlaybackNotice)
+        XCTAssertTrue(engine.isNativePipelineActive)
+        let pipeline = engine.nativePipeline
+        XCTAssertEqual(engine.availableAudioTracks.count, expectedAudioTracks)
+        let audio = try XCTUnwrap(pipeline.demuxedAudioTracks.first {
+            $0.trackNumber == pipeline.activeAudioTrackNumber
+        })
+        if expectedAudioTracks > 1 {
+            XCTAssertEqual(engine.availableAudioTracks.first?.formatDescription, "WAVE FORMAT 0X7FFF")
+            XCTAssertEqual(engine.selectedAudioTrack?.id, engine.availableAudioTracks.last?.id)
+            XCTAssertNotNil(engine.audioTrackSelectionError)
+        }
+        XCTAssertEqual(audio.sampleRate, 48_000)
+        XCTAssertEqual(audio.channels, 1)
+        XCTAssertEqual(audio.bitDepth, bitDepth)
+        XCTAssertEqual(engine.selectedAudioTrack?.formatDescription, "PCM Lossless")
+        XCTAssertEqual(pipeline.duration, 1.0, accuracy: 0.001)
+
+        engine.play()
+        var deliveredPTS: [Double] = []
+        var latestAudioTime = 0.0
+        let playbackDeadline = ContinuousClock.now + .seconds(5)
+        while !engine.hasEnded && engine.playbackError == nil && ContinuousClock.now < playbackDeadline {
+            latestAudioTime = max(latestAudioTime, pipeline.audioOutputTime)
+            if let buffer = pipeline.nextFrameForDisplay(),
+               let time = (CVBufferCopyAttachment(buffer, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue {
+                XCTAssertEqual(CVPixelBufferGetWidth(buffer), 64)
+                XCTAssertEqual(CVPixelBufferGetHeight(buffer), 48)
+                XCTAssertGreaterThan(time, deliveredPTS.last ?? -1)
+                deliveredPTS.append(time)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(engine.currentTime, 1, accuracy: 0.001)
+        XCTAssertGreaterThan(deliveredPTS.count, 5)
+        XCTAssertEqual(try XCTUnwrap(deliveredPTS.last), 11.0 / 12, accuracy: 0.001)
+        XCTAssertGreaterThan(latestAudioTime, 0.75)
+    }
+
+    func testNativePlaybackDeliversFlashMarkersAndDrainsReferenceAudio() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/sync-flash-click.mov")
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+        let loaded = await pipeline.load(url: fixture)
+        XCTAssertTrue(loaded)
+        XCTAssertNotNil(pipeline.activeAudioTrackNumber)
+
+        var ended = false
+        pipeline.onPlaybackEnded = { ended = true }
+        let deadline = ContinuousClock.now + .seconds(7)
+        let markerFrames = [15, 45, 75]
+        var deliveredMarkers = Set<Int>()
+        var latestAudioTime = 0.0
+        var lastVideoTime = 0.0
+        pipeline.play()
+        while !ended && ContinuousClock.now < deadline {
+            latestAudioTime = max(latestAudioTime, pipeline.audioOutputTime)
+            if let pixel = pipeline.nextFrameForDisplay(),
+               let time = (CVBufferCopyAttachment(pixel, "FramesPTS" as CFString, nil) as? NSNumber)?.doubleValue {
+                lastVideoTime = time
+                let frame = Int((time * 30).rounded())
+                XCTAssertEqual(time, Double(frame) / 30, accuracy: 0.001)
+                if let marker = markerFrames.first(where: { frame == $0 || frame == $0 + 1 }) {
+                    guard CVPixelBufferIsPlanar(pixel),
+                          CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else {
+                        return XCTFail("Could not read the decoded flash luma")
+                    }
+                    let luma = CVPixelBufferGetBaseAddressOfPlane(pixel, 0)?.load(as: UInt8.self)
+                    CVPixelBufferUnlockBaseAddress(pixel, .readOnly)
+                    XCTAssertGreaterThan(try XCTUnwrap(luma), 200)
+                    deliveredMarkers.insert(marker)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(ended)
+        XCTAssertEqual(deliveredMarkers, Set(markerFrames))
+        XCTAssertGreaterThan(latestAudioTime, 2.8)
+        XCTAssertEqual(lastVideoTime, 89.0 / 30, accuracy: 0.07)
+    }
+
+    func testMixedMOVWithAACPrimingPlaysThroughSystemEOF() async throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        var audio = try Data(contentsOf: fixtures.appendingPathComponent("aac-end-edit.m4a"))
+        let edit = try XCTUnwrap(audio.range(of: Data("elst".utf8)))
+        let start = edit.lowerBound + 16
+        audio.replaceSubrange(start..<(start + 4), with: [0, 0, 0x08, 0x40])
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let audioFile = temporary.appendingPathExtension("m4a")
+        let movieFile = temporary.appendingPathExtension("mov")
+        defer {
+            try? FileManager.default.removeItem(at: audioFile)
+            try? FileManager.default.removeItem(at: movieFile)
+        }
+        try audio.write(to: audioFile)
+
+        let composition = AVMutableComposition()
+        let duration = CMTime(value: 1, timescale: 2)
+        let media: [(AVMediaType, URL)] = [
+            (.video, fixtures.appendingPathComponent("stereo-pcm.mov")),
+            (.audio, audioFile)
+        ]
+        for (type, file) in media {
+            let asset = AVURLAsset(url: file)
+            let tracks = try await asset.loadTracks(withMediaType: type)
+            let source = try XCTUnwrap(tracks.first)
+            let range = try await source.load(.timeRange)
+            let target = try XCTUnwrap(composition.addMutableTrack(
+                withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid
+            ))
+            try target.insertTimeRange(CMTimeRange(start: range.start, duration: duration), of: source, at: .zero)
+        }
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        try await exporter.export(to: movieFile, as: .mov)
+        let exportedAsset = AVURLAsset(url: movieFile)
+        let exportedAudioTracks = try await exportedAsset.loadTracks(withMediaType: .audio)
+        let exportedAudio = try XCTUnwrap(exportedAudioTracks.first)
+        let segments = try await exportedAudio.load(.segments)
+        let audioEdit = try XCTUnwrap(segments.first)
+        XCTAssertGreaterThan(audioEdit.timeMapping.source.start.seconds, 0)
+        XCTAssertGreaterThan(audioEdit.timeMapping.target.end.seconds, 0.15)
+        XCTAssertThrowsError(try MP4Demuxer(url: movieFile)) { error in
+            guard case MP4DemuxerError.unsupportedPlaybackEdits = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: movieFile, initialSeekTime: 0.15, autoPlay: false)
+        let loadDeadline = ContinuousClock.now + .seconds(8)
+        while (engine.player.currentItem?.status != .readyToPlay ||
+               abs(engine.player.currentTime().seconds - 0.15) > 0.05) &&
+              engine.playbackError == nil && ContinuousClock.now < loadDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertFalse(engine.isNativePipelineActive)
+        XCTAssertEqual(engine.player.currentItem?.status, .readyToPlay)
+        XCTAssertEqual(engine.player.currentTime().seconds, 0.15, accuracy: 0.05)
+
+        engine.play()
+        let playbackDeadline = ContinuousClock.now + .seconds(5)
+        while !engine.hasEnded && engine.playbackError == nil && ContinuousClock.now < playbackDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(engine.player.currentTime().seconds, duration.seconds, accuracy: 0.05)
     }
 
     func testRepeatedMOVWithTimelineEditsUsesSystemPlayer() async throws {

@@ -40,7 +40,12 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
     public private(set) var isHardwareAccelerated: Bool = false
     public private(set) var decoderImplementationName: String = "VideoToolbox"
     
+    // VideoToolbox calls may invoke a callback synchronously. Keep their
+    // lifetime lock separate from the frame state used by the callback.
+    private let sessionCallLock = NSLock()
+    private let deliveryLock = NSLock()
     private let frameLock = NSLock()
+    private var invalidated = false
     private var sessionGeneration: Int = 0
     private var onFrameDecoded: FrameHandler?
     private var bufferedFrames: [DecodedVideoFrame] = []
@@ -88,7 +93,11 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
     }
     
     public func invalidate() {
+        sessionCallLock.lock()
+        defer { sessionCallLock.unlock() }
+        deliveryLock.lock()
         frameLock.lock()
+        invalidated = true
         sessionGeneration &+= 1
         let s = session
         session = nil
@@ -96,6 +105,7 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
         decoderImplementationName = "None"
         bufferedFrames.removeAll()
         frameLock.unlock()
+        deliveryLock.unlock()
         
         if let s = s {
             VTDecompressionSessionWaitForAsynchronousFrames(s)
@@ -104,6 +114,8 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
     }
     
     public func flush() {
+        deliveryLock.lock()
+        defer { deliveryLock.unlock() }
         frameLock.lock()
         defer { frameLock.unlock() }
         sessionGeneration &+= 1
@@ -111,6 +123,8 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
     }
     
     public func waitForFrames() {
+        sessionCallLock.lock()
+        defer { sessionCallLock.unlock() }
         frameLock.lock()
         let s = session
         frameLock.unlock()
@@ -190,6 +204,8 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
             ?? NALParser.extractAnnexBNALUnits(from: packet.data)
         guard let desc = Self.parameterSetDescription(track: track, units: units, lengthSize: nalLengthSize ?? 4) else { return false }
         return frameLock.withLock {
+            guard !invalidated else { return false }
+            if session != nil { return true }
             formatDescription = desc
             return setupDecompressionSession(with: desc)
         }
@@ -321,6 +337,11 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
     
     // MARK: - Frame Decompression
     
+    static func decodeTimestamp(for packet: DemuxedPacket) -> CMTime {
+        guard packet.hasExplicitDecodeTimestamp, packet.dts.isFinite else { return .invalid }
+        return CMTime(seconds: packet.dts, preferredTimescale: 1_000_000)
+    }
+
     /// Feeds an elementary demuxed video packet into the VideoToolbox hardware decoder.
     public func decode(packet: DemuxedPacket, doNotOutput: Bool = false) -> Bool {
         return autoreleasepool {
@@ -338,7 +359,7 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
             
             // Construct CMSampleTimingInfo
             let ptsTime = CMTime(seconds: packet.pts, preferredTimescale: 1_000_000)
-            let dtsTime = CMTime.invalid
+            let dtsTime = Self.decodeTimestamp(for: packet)
             let durationTime: CMTime
             if let dur = packet.duration, dur > 0 {
                 durationTime = CMTime(seconds: dur, preferredTimescale: 1_000_000)
@@ -393,7 +414,9 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
                 decodeFlags.insert(._DoNotOutputFrame)
             }
             
-            // Submit to Apple Silicon VideoToolbox ASIC with modern Swift completion handler
+            // Keep the session valid until VideoToolbox accepts the submission.
+            sessionCallLock.lock()
+            defer { sessionCallLock.unlock() }
             frameLock.lock()
             let currentGen = self.sessionGeneration
             guard let activeSession = self.session else {
@@ -409,6 +432,8 @@ nonisolated public final class VideoToolboxDecoder: @unchecked Sendable {
                 infoFlagsOut: nil
             ) { [weak self] status, infoFlags, imageBuffer, _, presentationTimeStamp, presentationDuration in
                 guard let self = self else { return }
+                self.deliveryLock.lock()
+                defer { self.deliveryLock.unlock() }
                 self.frameLock.lock()
                 guard self.sessionGeneration == currentGen else {
                     self.frameLock.unlock()

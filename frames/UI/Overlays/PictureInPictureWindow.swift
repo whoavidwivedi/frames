@@ -182,7 +182,7 @@ public struct PictureInPictureContentView: View {
                 MetalVideoCanvasView(
                     renderer: engine.nativePipeline.renderer,
                     isPlaying: engine.isPlaying,
-                    videoFrameRate: engine.metadata.frameRate > 0 ? engine.metadata.frameRate : 60.0,
+                    videoFrameRate: engine.presentationFrameRate,
                     playbackPipeline: engine.nativePipeline
                 ) {
                     engine.nativePipeline.nextFrameForDisplay()

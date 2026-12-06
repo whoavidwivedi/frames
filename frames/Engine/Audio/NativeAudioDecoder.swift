@@ -11,6 +11,7 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 import AVFoundation
+import Accelerate
 
 nonisolated private let kAudioDecoderEndOfBatchStatus: OSStatus = 0x454F5042 // 'EOPB'
 
@@ -22,6 +23,7 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
     public let sampleRate: Double
     public let channels: Int
     public let outputFormat: AVAudioFormat
+    private var opusOutputGain: Float = 1
     
     private var converter: AudioConverterRef?
     private let isPCM: Bool
@@ -98,9 +100,15 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
             avFormat = AVAudioFormat(standardFormatWithSampleRate: sRate, channels: channelCount)
         } else {
             let layoutTag: AudioChannelLayoutTag
-            switch channelCount {
-            case 6: layoutTag = kAudioChannelLayoutTag_MPEG_5_1_D
-            case 8: layoutTag = kAudioChannelLayoutTag_MPEG_7_1_B
+            switch (track.isOpus, channelCount) {
+            case (true, 3): layoutTag = kAudioChannelLayoutTag_Ogg_3_0
+            case (true, 4): layoutTag = kAudioChannelLayoutTag_Ogg_4_0
+            case (true, 5): layoutTag = kAudioChannelLayoutTag_Ogg_5_0
+            case (true, 6): layoutTag = kAudioChannelLayoutTag_Ogg_5_1
+            case (true, 7): layoutTag = kAudioChannelLayoutTag_Ogg_6_1
+            case (true, 8): layoutTag = kAudioChannelLayoutTag_Ogg_7_1
+            case (_, 6): layoutTag = kAudioChannelLayoutTag_MPEG_5_1_D
+            case (_, 8): layoutTag = kAudioChannelLayoutTag_MPEG_7_1_B
             default: layoutTag = kAudioChannelLayoutTag_Stereo
             }
             if let layout = AVAudioChannelLayout(layoutTag: layoutTag) {
@@ -204,16 +212,25 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
         }
         
         // Set magic cookie (e.g. AAC AudioSpecificConfig, Opus header, etc.) if provided
-        if let cookie = track.codecPrivate, !cookie.isEmpty {
-            cookie.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    AudioConverterSetProperty(
-                        c,
-                        kAudioConverterDecompressionMagicCookie,
-                        UInt32(cookie.count),
-                        base
-                    )
+        if var cookie = track.codecPrivate, !cookie.isEmpty {
+            if track.isOpus, cookie.count >= 19, cookie.starts(with: "OpusHead".utf8) {
+                let low = cookie.startIndex + 16
+                let high = low + 1
+                let gain = Int16(bitPattern: UInt16(cookie[low]) | UInt16(cookie[high]) << 8)
+                if gain != 0 {
+                    opusOutputGain = Float(pow(10.0, Double(gain) / 5_120))
+                    // The PCM path applies header gain once, independent of converter behavior.
+                    cookie[low] = 0
+                    cookie[high] = 0
                 }
+            }
+            let cookieStatus = cookie.withUnsafeBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return -1 }
+                return AudioConverterSetProperty(c, kAudioConverterDecompressionMagicCookie, UInt32(cookie.count), base)
+            }
+            if track.isOpus && channels > 2 && cookieStatus != noErr {
+                AudioConverterDispose(c)
+                return nil
             }
         }
         
@@ -262,6 +279,50 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
         feeder.hasSupplied = false
     }
     
+    /// Apply container edits to decoded frames before scheduling audio.
+    func presentationTime(for packet: DemuxedPacket, trimming pcm: AVAudioPCMBuffer) -> Double? {
+        if !track.isOpus {
+            guard packet.trailingAudioTrim > 0, track.codecID.lowercased() == "mp4a" else {
+                return packet.pts
+            }
+            let trim = packet.trailingAudioTrim * pcm.format.sampleRate
+            guard trim.isFinite else { return packet.pts }
+            pcm.frameLength -= AVAudioFrameCount(min(Double(pcm.frameLength), trim.rounded()))
+            return pcm.frameLength > 0 ? packet.pts : nil
+        }
+        guard track.codecDelayNs > 0 || packet.leadingAudioTrim > 0 || packet.trailingAudioTrim > 0 else {
+            return packet.pts
+        }
+        let rate = pcm.format.sampleRate
+        guard packet.pts.isFinite, rate > 0, let duration = MatroskaDemuxer.opusPacketDuration(packet.data),
+              let nominal = Int(exactly: (rate * duration).rounded()) else { return packet.pts }
+        let decoded = Int(pcm.frameLength)
+        let framesOmittedByConverter = max(0, nominal - decoded)
+        let start = packet.pts - Double(track.codecDelayNs) / 1_000_000_000
+            + Double(framesOmittedByConverter) / rate
+        let leading = max(0, trimFrames(seconds: packet.leadingAudioTrim, limit: max(nominal, decoded)) - framesOmittedByConverter)
+        let negativeTime = Int(min(Double(decoded), max(0, (-start * rate).rounded(.up))))
+        let framesToTrim = max(leading, negativeTime)
+        let trailing = trimFrames(seconds: packet.trailingAudioTrim, limit: decoded)
+        let remaining = decoded - framesToTrim - trailing
+
+        func trimFrames(seconds: Double, limit: Int) -> Int {
+            guard seconds.isFinite, seconds > 0 else { return 0 }
+            return Int(min(Double(limit), (seconds * rate).rounded()))
+        }
+        guard remaining > 0 else { return nil }
+        if framesToTrim == 0 {
+            pcm.frameLength = AVAudioFrameCount(remaining)
+            return start
+        }
+        guard let channels = pcm.floatChannelData else { return nil }
+        for channel in 0..<Int(pcm.format.channelCount) {
+            memmove(channels[channel], channels[channel] + framesToTrim, remaining * MemoryLayout<Float>.stride)
+        }
+        pcm.frameLength = AVAudioFrameCount(remaining)
+        return max(0, start + Double(framesToTrim) / rate)
+    }
+
     // MARK: - Decoding
     
     /// Translates an elementary demuxed audio packet into an uncompressed 32-bit Float AVAudioPCMBuffer.
@@ -354,6 +415,12 @@ nonisolated public final class NativeAudioDecoder: @unchecked Sendable {
                 return nil
             }
             pcmBuffer.frameLength = ioOutputFrames
+            if opusOutputGain != 1, let channels = pcmBuffer.floatChannelData {
+                var gain = opusOutputGain
+                for channel in 0..<Int(pcmBuffer.format.channelCount) {
+                    vDSP_vsmul(channels[channel], 1, &gain, channels[channel], 1, vDSP_Length(ioOutputFrames))
+                }
+            }
             return pcmBuffer
         }
     }

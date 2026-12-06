@@ -31,6 +31,7 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private var frames: [CachedFrame] = []
     private var _maxCapacity: Int
+    private var powerConstrained = false
     private let byteBudget: Int
     private var cachedBytes = 0
     private var accessCounter: UInt64 = 0
@@ -40,7 +41,7 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
     public var maxCapacity: Int {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        return _maxCapacity
+        return effectiveCapacity
     }
     
     // MARK: - Resolution-Aware Scaling
@@ -117,6 +118,18 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
         trimToBudget()
     }
     
+    func setPowerConstrained(_ constrained: Bool) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard powerConstrained != constrained else { return }
+        powerConstrained = constrained
+        trimToBudget()
+    }
+
+    private var effectiveCapacity: Int {
+        powerConstrained ? min(2, _maxCapacity) : _maxCapacity
+    }
+
     public var count: Int {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
@@ -144,7 +157,7 @@ nonisolated public final class ScrubFrameCache: @unchecked Sendable {
 
     // Keep the newest preview even when a single surface exceeds the budget.
     private func trimToBudget() {
-        while frames.count > _maxCapacity || (frames.count > 1 && cachedBytes > byteBudget) {
+        while frames.count > effectiveCapacity || (frames.count > 1 && cachedBytes > byteBudget) {
             guard let index = frames.indices.min(by: { frames[$0].accessTime < frames[$1].accessTime }) else { return }
             cachedBytes -= CVPixelBufferGetDataSize(frames.remove(at: index).buffer)
         }

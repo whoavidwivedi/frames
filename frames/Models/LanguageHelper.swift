@@ -153,7 +153,7 @@ nonisolated public enum LanguageHelper: Sendable {
         case "A_FLAC", "FLAC": return "FLAC Lossless"
         case "A_OPUS", "OPUS": return "Opus"
         case "A_VORBIS", "VORBIS": return "Vorbis"
-        case "A_PCM/INT/LIT", "A_PCM/INT/BIG", "PCM", "LPCM", "IN24", "IN32": return "PCM Lossless"
+        case "A_PCM/INT/LIT", "A_PCM/INT/BIG", "PCM", "LPCM", "IN24", "IN32", "RAW": return "PCM Lossless"
         case "A_MP3", "MP3", ".MP3": return "MP3"
         case "A_ALAC", "ALAC": return "Apple Lossless (ALAC)"
         default:

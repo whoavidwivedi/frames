@@ -5,11 +5,14 @@ nonisolated public struct DemuxedPacket: Sendable {
     public let trackNumber: UInt64
     public let pts: Double       // Presentation timestamp in seconds
     public let dts: Double       // Decode timestamp in seconds
+    let hasExplicitDecodeTimestamp: Bool
     public let duration: Double? // Duration in seconds
     public let isKeyframe: Bool
     public let isDiscardable: Bool
     public let data: Data
     public let fileOffset: UInt64
+    let leadingAudioTrim: Double
+    let trailingAudioTrim: Double
 
     public init(
         trackNumber: UInt64,
@@ -19,16 +22,22 @@ nonisolated public struct DemuxedPacket: Sendable {
         isKeyframe: Bool,
         isDiscardable: Bool = false,
         data: Data,
-        fileOffset: UInt64 = 0
+        fileOffset: UInt64 = 0,
+        leadingAudioTrim: Double = 0,
+        trailingAudioTrim: Double = 0,
+        hasExplicitDecodeTimestamp: Bool = false
     ) {
         self.trackNumber = trackNumber
         self.pts = pts
         self.dts = dts
+        self.hasExplicitDecodeTimestamp = hasExplicitDecodeTimestamp
         self.duration = duration
         self.isKeyframe = isKeyframe
         self.isDiscardable = isDiscardable
         self.data = data
         self.fileOffset = fileOffset
+        self.leadingAudioTrim = leadingAudioTrim
+        self.trailingAudioTrim = trailingAudioTrim
     }
 }
 
