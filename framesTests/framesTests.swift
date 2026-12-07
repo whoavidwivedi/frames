@@ -169,6 +169,24 @@ final class FramesTests: XCTestCase {
         XCTAssertGreaterThan(engine.duration, 0)
         XCTAssertTrue(engine.availableSubtitleTracks.contains { $0.id == sidecar.id })
         XCTAssertEqual(engine.selectedSubtitleTrack.id, sidecar.id)
+
+        engine.play()
+        let cueDeadline = ContinuousClock.now + .seconds(4)
+        var appearedAt: Double?
+        var clearedAt: Double?
+        while ContinuousClock.now < cueDeadline {
+            _ = engine.nativePipeline.nextFrameForDisplay()
+            if engine.activeSubtitleText == "External cue" {
+                appearedAt = appearedAt ?? engine.currentTime
+            } else if appearedAt != nil && engine.activeSubtitleText.isEmpty {
+                clearedAt = engine.currentTime
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try XCTUnwrap(appearedAt), 0.1, accuracy: 0.12)
+        XCTAssertEqual(try XCTUnwrap(clearedAt), 1.0, accuracy: 0.12)
+        XCTAssertNil(engine.playbackError)
     }
 
     func testExactSeekReplacesRapidScrubPreviews() async throws {
