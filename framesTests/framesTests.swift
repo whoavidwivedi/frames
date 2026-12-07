@@ -1243,6 +1243,26 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(recovered.pts, Double(delivered) * 0.02, accuracy: 0.000_001)
     }
 
+    func testOggFLACRejectsUnverifiedTerminalSamplePositions() throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let flac = try Data(contentsOf: fixtures.appendingPathComponent("flac.oga"))
+        let vorbis = try Data(contentsOf: fixtures.appendingPathComponent("vorbis.oga"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        var damaged = flac
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: file)
+        XCTAssertNil(try OggOpusDemuxer.flacPlaybackEnd(at: file))
+
+        try (flac + vorbis).write(to: file)
+        XCTAssertNil(try OggOpusDemuxer.flacPlaybackEnd(at: file))
+
+        try flac.dropLast().write(to: file)
+        XCTAssertNil(try OggOpusDemuxer.flacPlaybackEnd(at: file))
+    }
+
     func testOggFLACUsesGranulePositionForPlaybackEnd() async throws {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/flac.oga")
