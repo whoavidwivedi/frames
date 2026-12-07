@@ -520,7 +520,13 @@ public final class VideoPlayerEngine {
         playbackSignposter.emitEvent("System Player Selected")
         self.isNativePipelineActive = false
 
-        let asset = inspectedAsset ?? AVURLAsset(url: url)
+        // FLAC can end in a partial block. The default AVPlayerItem duration
+        // can round that block up even when the asset knows the sample count.
+        let preciseFLAC = url.isFileURL && url.pathExtension.lowercased() == "flac"
+        let asset = inspectedAsset ?? AVURLAsset(
+            url: url,
+            options: preciseFLAC ? [AVURLAssetPreferPreciseDurationAndTimingKey: true] : nil
+        )
         let playerItem = AVPlayerItem(asset: asset)
 
         // Apple Silicon low-latency audio/video configuration with broad time-pitch scaling

@@ -1343,8 +1343,8 @@ final class FramesTests: XCTestCase {
 
     func testLosslessFLACAndALACPlayThroughSystemRoute() async throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 27_648))
-        buffer.frameLength = 27_648
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 24_000))
+        buffer.frameLength = 24_000
         let samples = try XCTUnwrap(buffer.floatChannelData?[0])
         for frame in 0..<Int(buffer.frameLength) {
             samples[frame] = Float(sin(Double(frame) * 2 * .pi * 440 / 48_000)) * 0.25
@@ -1383,7 +1383,7 @@ final class FramesTests: XCTestCase {
             XCTAssertNil(engine.nativePipeline.renderer, ext)
             XCTAssertEqual(engine.selectedAudioTrack?.channelLayout, "Mono", ext)
             XCTAssertEqual(engine.selectedAudioTrack?.formatDescription, label, ext)
-            XCTAssertEqual(engine.duration, 0.576, accuracy: 0.01, ext)
+            XCTAssertEqual(engine.duration, 0.5, accuracy: 0.01, ext)
 
             engine.play()
             let endDeadline = ContinuousClock.now + .seconds(5)
