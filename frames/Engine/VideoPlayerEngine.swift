@@ -686,6 +686,7 @@ public final class VideoPlayerEngine {
         lastSyncTime = clamped
         lastSyncDate = Date()
         displayTime = clamped
+        updateActiveSubtitle(at: clamped)
         if isPlaying { playbackPositionRevision &+= 1 }
 
         if pendingPlaybackIntent != nil || (!isNativePipelineActive && player.currentItem?.status == .unknown) {

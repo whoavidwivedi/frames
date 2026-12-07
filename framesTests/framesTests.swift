@@ -170,6 +170,16 @@ final class FramesTests: XCTestCase {
         XCTAssertTrue(engine.availableSubtitleTracks.contains { $0.id == sidecar.id })
         XCTAssertEqual(engine.selectedSubtitleTrack.id, sidecar.id)
 
+        engine.seek(to: 0.6, exact: true)
+        XCTAssertEqual(engine.activeSubtitleText, "External cue")
+        engine.seek(to: 1.2, exact: true)
+        XCTAssertTrue(engine.activeSubtitleText.isEmpty)
+        engine.seek(to: 0.6, exact: true)
+        XCTAssertEqual(engine.activeSubtitleText, "External cue")
+        engine.seek(to: 0, exact: true)
+        XCTAssertTrue(engine.activeSubtitleText.isEmpty)
+        XCTAssertFalse(engine.isPlaying)
+
         engine.play()
         let cueDeadline = ContinuousClock.now + .seconds(4)
         var appearedAt: Double?
