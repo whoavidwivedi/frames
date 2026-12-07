@@ -353,6 +353,31 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
         return comments
     }
 
+    // Ogg FLAC maps granule positions to PCM sample counts. Inspect only
+    // the identification and terminal pages of a single logical stream.
+    static func flacPlaybackEnd(at url: URL) throws -> (samples: Int64, rate: Int32)? {
+        let source = try FileWindow(url: url)
+        defer { source.close() }
+        let length = source.length
+        let first = try readPage(source, offset: 0, fileSize: length)
+        let header: [UInt8] = [0x7f, 0x46, 0x4c, 0x41, 0x43, 1, 0]
+        guard first.isBeginning, !first.isContinuation, first.sequence == 0,
+              first.laces == Data([51]), first.body.starts(with: header),
+              first.body[9..<13] == Data("fLaC".utf8),
+              first.body[13] & 0x7f == 0,
+              first.body[14..<17] == Data([0, 0, 34]) else { return nil }
+
+        let streamInfo = first.body[27..<35].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let rate = Int32(streamInfo >> 44)
+        let declaredSamples = streamInfo & 0xF_FFFF_FFFF
+        let tailOffset = length - min(length, UInt64(maximumPageSize))
+        guard rate > 0, let last = try findPage(source, from: tailOffset, fileSize: length, matching: {
+            $0.isEnd && $0.end == length && $0.serial == first.serial
+        }), last.granule > 0, last.granule <= 0xF_FFFF_FFFF,
+              declaredSamples == 0 || declaredSamples == last.granule else { return nil }
+        return (Int64(last.granule), rate)
+    }
+
     private static func packetFrames(_ packet: Data) throws -> UInt64 {
         guard let seconds = MatroskaDemuxer.opusPacketDuration(packet) else { throw OggOpusError.packet }
         return UInt64((seconds * sampleRate).rounded())

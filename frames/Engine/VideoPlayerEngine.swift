@@ -516,7 +516,8 @@ public final class VideoPlayerEngine {
     /// Secondary fallback pipeline leveraging AVFoundation for streaming protocols
     /// and formats outside of Frames' native binary demuxer suite.
     private func loadAVPlayerPipeline(url: URL, initialSeekTime: Double?, generation: UInt, autoPlay: Bool, nativeError: String? = nil, inspectedAsset: AVURLAsset? = nil,
-                                      videoOnlyRecoveryContainer: PlaybackPipeline.ContainerType? = nil) {
+                                      videoOnlyRecoveryContainer: PlaybackPipeline.ContainerType? = nil,
+                                      playbackEnd: CMTime? = nil) {
         playbackSignposter.emitEvent("System Player Selected")
         self.isNativePipelineActive = false
 
@@ -528,6 +529,10 @@ public final class VideoPlayerEngine {
             options: preciseFLAC ? [AVURLAssetPreferPreciseDurationAndTimingKey: true] : nil
         )
         let playerItem = AVPlayerItem(asset: asset)
+        if let playbackEnd {
+            playerItem.forwardPlaybackEndTime = playbackEnd
+            duration = playbackEnd.seconds
+        }
 
         // Apple Silicon low-latency audio/video configuration with broad time-pitch scaling
         playerItem.audioTimePitchAlgorithm = .spectral
@@ -1055,7 +1060,8 @@ public final class VideoPlayerEngine {
                 guard let self, self.loadGeneration == generation, self.player.currentItem === playerItem else { return }
                 if playerItem.status == .readyToPlay {
                     self.interruptedRead = nil
-                    let d = playerItem.duration.seconds
+                    let d = playerItem.forwardPlaybackEndTime.isNumeric
+                        ? playerItem.forwardPlaybackEndTime.seconds : playerItem.duration.seconds
                     if !d.isNaN && !d.isInfinite && d > 0 {
                         self.duration = d
                         if self.currentTime > d {
@@ -1191,6 +1197,17 @@ public final class VideoPlayerEngine {
                 return
             }
 
+            let playbackEnd: CMTime?
+            if !success, containerType == .ogg, url.isFileURL {
+                playbackEnd = await Task.detached(priority: .userInitiated) {
+                    guard let end = try? OggOpusDemuxer.flacPlaybackEnd(at: url) else { return nil as CMTime? }
+                    return CMTime(value: end.samples, timescale: end.rate)
+                }.value
+                guard loadGeneration == generation, currentURL == url else { return }
+            } else {
+                playbackEnd = nil
+            }
+
             let initialSeekTime = pendingInitialSeekTime
             pendingInitialSeekTime = nil
             let autoPlay = pendingPlaybackIntent ?? autoPlay
@@ -1211,7 +1228,7 @@ public final class VideoPlayerEngine {
                     return
                 }
                 self.loadAVPlayerPipeline(url: url, initialSeekTime: initialSeekTime, generation: generation,
-                                          autoPlay: autoPlay, nativeError: reason, videoOnlyRecoveryContainer: recoveryContainer)
+                                          autoPlay: autoPlay, nativeError: reason, videoOnlyRecoveryContainer: recoveryContainer, playbackEnd: playbackEnd)
                 return
             }
 

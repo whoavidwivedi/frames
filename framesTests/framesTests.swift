@@ -1243,6 +1243,27 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(recovered.pts, Double(delivered) * 0.02, accuracy: 0.000_001)
     }
 
+    func testOggFLACUsesGranulePositionForPlaybackEnd() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/flac.oga")
+        let ending = try XCTUnwrap(OggOpusDemuxer.flacPlaybackEnd(at: fixture))
+        XCTAssertEqual(ending.samples, 24_000)
+        XCTAssertEqual(ending.rate, 48_000)
+
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: fixture, autoPlay: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let item = try XCTUnwrap(engine.player.currentItem)
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(engine.duration, 0.5, accuracy: 0.001)
+        XCTAssertEqual(item.currentTime().seconds, 0.5, accuracy: 0.005)
+    }
+
     func testOggVorbisFallbackThroughEOF() async throws {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/vorbis.oga")
