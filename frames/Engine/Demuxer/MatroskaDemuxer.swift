@@ -59,7 +59,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             }
     }
     public var audioTracks: [DemuxedTrack] {
-        tracks.values.filter { $0.isAudio }
+        tracks.values.filter { $0.isAudio }.sorted { $0.trackNumber < $1.trackNumber }
     }
     public var subtitleTracks: [DemuxedTrack] {
         tracks.values.filter { $0.isSubtitle }

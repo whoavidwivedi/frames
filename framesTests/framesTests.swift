@@ -577,6 +577,7 @@ final class FramesTests: XCTestCase {
         while engine.availableAudioTracks.count < 2, engine.playbackError == nil, ContinuousClock.now < firstDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertEqual(engine.availableAudioTracks.compactMap(\.trackNumber), [1, 2])
         let originalAlternate = try XCTUnwrap(engine.availableAudioTracks.first { $0.id != engine.selectedAudioTrack?.id })
         engine.selectAudioTrack(originalAlternate)
         engine.loadMedia(from: replacement, initialSeekTime: 0.3, autoPlay: false)
@@ -585,6 +586,7 @@ final class FramesTests: XCTestCase {
         while engine.availableAudioTracks.count < 2, engine.playbackError == nil, ContinuousClock.now < replacementDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertEqual(engine.availableAudioTracks.compactMap(\.trackNumber), [1, 2])
         let alternate = try XCTUnwrap(engine.availableAudioTracks.first { $0.id != engine.selectedAudioTrack?.id })
         XCTAssertEqual(alternate.trackNumber, originalAlternate.trackNumber)
         engine.selectAudioTrack(alternate)
