@@ -1412,6 +1412,22 @@ public final class VideoPlayerEngine {
         self.metadata = meta
     }
 
+    private func systemAudioDetails(for track: AVAssetTrack) async -> (layout: String, codec: String) {
+        guard let formats = try? await track.load(.formatDescriptions), let first = formats.first else {
+            return ("", "")
+        }
+        let codec = CMFormatDescriptionGetMediaSubType(first)
+        let channels = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee.mChannelsPerFrame ?? 0
+        let consistentChannels = channels > 0 && formats.allSatisfy {
+            CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame == channels
+        }
+        let consistentCodec = codec != 0 && formats.allSatisfy { CMFormatDescriptionGetMediaSubType($0) == codec }
+        return (
+            consistentChannels ? LanguageHelper.channelDescription(channels: Int(channels)) : "",
+            consistentCodec ? LanguageHelper.audioCodecDescription(codecID: codec.fourCCString) : ""
+        )
+    }
+
     private func extractTracks(from item: AVPlayerItem, generation: UInt) async {
         // Extract audible (audio) tracks
         var audios: [AudioTrack] = []
@@ -1419,15 +1435,22 @@ public final class VideoPlayerEngine {
 
         if let audioGroup = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
             let activeAudibleOption = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
+            // AVFoundation does not expose a track ID for a selection option.
+            var singleStreamDetails = (layout: "", codec: "")
+            if audioGroup.options.count == 1,
+               let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+               tracks.count == 1, let track = tracks.first {
+                singleStreamDetails = await systemAudioDetails(for: track)
+            }
             for (idx, option) in audioGroup.options.enumerated() {
                 let displayName = option.displayName
                 let lang = option.locale?.language.languageCode?.identifier ?? option.extendedLanguageTag ?? option.locale?.identifier
                 
-                let channelLayout = "Stereo"
-                var formatDesc = "AAC"
-                if let subType = option.mediaSubTypes.first {
-                    let fourCC = subType.uint32Value.fourCCString
-                    formatDesc = LanguageHelper.audioCodecDescription(codecID: fourCC)
+                let channelLayout = singleStreamDetails.layout
+                let advertisedCodecs = Set(option.mediaSubTypes.map(\.uint32Value))
+                var formatDesc = singleStreamDetails.codec
+                if advertisedCodecs.count == 1, let codec = advertisedCodecs.first, codec != 0 {
+                    formatDesc = LanguageHelper.audioCodecDescription(codecID: codec.fourCCString)
                 }
 
                 let trackTitle = LanguageHelper.formattedTrackTitle(
@@ -1456,16 +1479,7 @@ public final class VideoPlayerEngine {
                 let extendedTag = try? await track.load(.extendedLanguageTag)
                 let languageCode = try? await track.load(.languageCode)
                 let lang = extendedTag ?? languageCode
-                var channels = 2
-                var formatDesc = "AAC"
-                if let formats = try? await track.load(.formatDescriptions), let desc = formats.first {
-                    let subType = CMFormatDescriptionGetMediaSubType(desc)
-                    formatDesc = LanguageHelper.audioCodecDescription(codecID: subType.fourCCString)
-                    if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
-                        channels = Int(asbd.pointee.mChannelsPerFrame)
-                    }
-                }
-                let channelLayout = LanguageHelper.channelDescription(channels: channels)
+                let (channelLayout, formatDesc) = await systemAudioDetails(for: track)
                 let trackTitle = LanguageHelper.formattedTrackTitle(
                     displayName: "Track \(idx + 1)",
                     language: lang,

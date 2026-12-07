@@ -1288,18 +1288,17 @@ final class FramesTests: XCTestCase {
             try? FileManager.default.removeItem(at: url)
         }
 
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
         buffer.frameLength = 48_000
         let samples = try XCTUnwrap(buffer.floatChannelData)
         for frame in 0..<Int(buffer.frameLength) {
             let seconds = Double(frame) / 48_000
             samples[0][frame] = Float(sin(2 * Double.pi * 440 * seconds)) * 0.25
-            samples[1][frame] = Float(sin(2 * Double.pi * 880 * seconds)) * 0.25
         }
         do {
             let pcm = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
-                                                  channels: 2, interleaved: true))
+                                                  channels: 1, interleaved: true))
             let file = try AVAudioFile(forWriting: url, settings: pcm.settings)
             try file.write(from: buffer)
         }
@@ -1307,7 +1306,7 @@ final class FramesTests: XCTestCase {
         engine.loadMedia(from: url, autoPlay: false)
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(5)
-        while engine.duration == 0, engine.playbackError == nil, clock.now < deadline {
+        while (engine.duration == 0 || engine.availableAudioTracks.isEmpty), engine.playbackError == nil, clock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
 
@@ -1324,7 +1323,10 @@ final class FramesTests: XCTestCase {
         let description = try XCTUnwrap(descriptions.first)
         let stream = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(description)).pointee
         XCTAssertEqual(stream.mFormatID, kAudioFormatLinearPCM)
-        XCTAssertEqual(stream.mChannelsPerFrame, 2)
+        XCTAssertEqual(stream.mChannelsPerFrame, 1)
+        let menuTrack = try XCTUnwrap(engine.availableAudioTracks.first)
+        XCTAssertEqual(menuTrack.channelLayout, "Mono")
+        XCTAssertEqual(menuTrack.formatDescription, "PCM Lossless")
         XCTAssertEqual(stream.mBitsPerChannel, 16)
 
         engine.play()
