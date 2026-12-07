@@ -1464,6 +1464,42 @@ final class FramesTests: XCTestCase {
         }
     }
 
+    func testVBRMP3SeeksThroughSystemPlayerAndReachesEOF() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/vbr-sweep.mp3")
+        let engine = VideoPlayerEngine()
+        defer { engine.unloadMedia() }
+        engine.loadMedia(from: fixture, autoPlay: false)
+        let readyDeadline = ContinuousClock.now + .seconds(5)
+        while (engine.player.currentItem?.status != .readyToPlay || engine.availableAudioTracks.isEmpty),
+              engine.playbackError == nil, ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.isAudioOnly)
+        XCTAssertFalse(engine.isNativePipelineActive)
+        XCTAssertNil(engine.nativePipeline.renderer)
+        XCTAssertEqual(engine.selectedAudioTrack?.formatDescription, "MP3")
+        XCTAssertEqual(engine.duration, 1.5, accuracy: 0.05)
+
+        let tailTime = 1.4
+        engine.seek(to: tailTime, exact: true)
+        let seekDeadline = ContinuousClock.now + .seconds(5)
+        while abs(engine.player.currentTime().seconds - tailTime) > 0.01,
+              engine.playbackError == nil, ContinuousClock.now < seekDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(engine.player.currentTime().seconds, tailTime, accuracy: 0.01)
+        engine.play()
+        let endDeadline = ContinuousClock.now + .seconds(5)
+        while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < endDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.playbackError)
+        XCTAssertTrue(engine.hasEnded)
+        XCTAssertEqual(engine.player.currentTime().seconds, 1.5, accuracy: 0.05)
+    }
+
     func testStereo24BitAIFFUsesSystemPlayerThroughEOF() async throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathExtension("aiff")
