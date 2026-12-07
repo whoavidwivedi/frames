@@ -558,7 +558,31 @@ final class FramesTests: XCTestCase {
         let audiobook = url.deletingPathExtension().appendingPathExtension("m4b")
         try FileManager.default.copyItem(at: url, to: audiobook)
         defer { try? FileManager.default.removeItem(at: audiobook) }
-        for mediaURL in [url, audiobook] {
+        let tagged = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: tagged) }
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: AVURLAsset(url: url), presetName: AVAssetExportPresetAppleM4A))
+        let cover = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+                                                   bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+                                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for x in 0..<2 {
+            for y in 0..<2 { cover.setColor(.systemBlue, atX: x, y: y) }
+        }
+        let coverData = try XCTUnwrap(cover.representation(using: .png, properties: [:]))
+        let tags: [(AVMetadataIdentifier, NSCopying & NSObjectProtocol)] = [
+            (.commonIdentifierTitle, "Tagged Song" as NSString),
+            (.commonIdentifierArtist, "Frames Artist" as NSString),
+            (.commonIdentifierAlbumName, "Frames Album" as NSString),
+            (.commonIdentifierArtwork, coverData as NSData)
+        ]
+        exporter.metadata = tags.map { identifier, value in
+            let item = AVMutableMetadataItem()
+            item.identifier = identifier
+            item.value = value
+            return item
+        }
+        try await exporter.export(to: tagged, as: .m4a)
+
+        for mediaURL in [tagged, audiobook] {
             XCTAssertTrue(MediaSupport.accepts(mediaURL))
             engine.loadMedia(from: mediaURL, autoPlay: false)
             let clock = ContinuousClock()
@@ -571,6 +595,20 @@ final class FramesTests: XCTestCase {
             XCTAssertTrue(engine.isAudioOnly)
             XCTAssertFalse(engine.isNativePipelineActive)
             XCTAssertNil(engine.nativePipeline.renderer)
+            if mediaURL == tagged {
+                while engine.audioNowPlayingMetadata.artwork == nil, clock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let state = try XCTUnwrap(FramesNowPlaying.State(engine: engine, queue: FileOpenQueue.shared))
+                XCTAssertEqual(state.title, "Tagged Song")
+                XCTAssertEqual(state.audioMetadata.artist, "Frames Artist")
+                XCTAssertEqual(state.audioMetadata.album, "Frames Album")
+                XCTAssertEqual(state.audioMetadata.artwork?.bounds.size, CGSize(width: 2, height: 2))
+            } else {
+                let state = try XCTUnwrap(FramesNowPlaying.State(engine: engine, queue: FileOpenQueue.shared))
+                XCTAssertEqual(state.title, audiobook.deletingPathExtension().lastPathComponent)
+                XCTAssertEqual(state.audioMetadata, AudioNowPlayingMetadata())
+            }
         }
     }
 

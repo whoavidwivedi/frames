@@ -3,8 +3,17 @@ import AVFoundation
 import Combine
 import CoreMedia
 import CoreVideo
+import ImageIO
+import MediaPlayer
 import SwiftUI
 import VideoToolbox
+
+struct AudioNowPlayingMetadata: Equatable {
+    var title: String?
+    var artist: String?
+    var album: String?
+    var artwork: MPMediaItemArtwork?
+}
 
 // MARK: - Isolated High-Frequency Playback Clock Store
 /// Decouples high-frequency presentation clock updates from VideoPlayerEngine
@@ -132,6 +141,7 @@ public final class VideoPlayerEngine {
     }
     // MARK: - Metadata & Hardware
     public var metadata: VideoMetadata = VideoMetadata()
+    private(set) var audioNowPlayingMetadata = AudioNowPlayingMetadata()
 
     struct Chapter: Identifiable {
         let id: Int
@@ -389,6 +399,7 @@ public final class VideoPlayerEngine {
         audioTrackSelectionError = nil
         isAudioOnly = false
         metadata = VideoMetadata()
+        audioNowPlayingMetadata = AudioNowPlayingMetadata()
         nativePipeline.renderer?.preferredAspectRatio = nil
         activeInspectorSheet = nil
         updateBufferingStatus(false)
@@ -423,6 +434,7 @@ public final class VideoPlayerEngine {
         isPlaying = false
         isAudioOnly = false
         metadata = VideoMetadata()
+        audioNowPlayingMetadata = AudioNowPlayingMetadata()
         nativePipeline.renderer?.preferredAspectRatio = nil
 
         if isNativePipelineActive {
@@ -536,6 +548,9 @@ public final class VideoPlayerEngine {
             guard self.loadGeneration == generation, self.currentURL == url else { return }
             self.checkForExternalSubtitles(videoURL: url)
             await self.loadChapters(from: asset, generation: generation)
+            if self.isAudioOnly {
+                await self.loadAudioNowPlayingMetadata(from: asset, item: playerItem, generation: generation)
+            }
         }
     }
 
@@ -1410,6 +1425,43 @@ public final class VideoPlayerEngine {
         if audioOnly { PictureInPictureManager.shared.exitIfOwned(by: self) }
         if duration <= 0, meta.duration > 0 { duration = meta.duration }
         self.metadata = meta
+    }
+
+    private func loadAudioNowPlayingMetadata(from asset: AVURLAsset, item: AVPlayerItem, generation: UInt) async {
+        guard loadGeneration == generation, player.currentItem === item,
+              let tags = try? await asset.load(.commonMetadata) else { return }
+
+        func text(_ identifier: AVMetadataIdentifier) async -> String? {
+            guard let tag = AVMetadataItem.metadataItems(from: tags, filteredByIdentifier: identifier).first,
+                  let value = try? await tag.load(.stringValue) else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        var metadata = AudioNowPlayingMetadata()
+        metadata.title = await text(.commonIdentifierTitle)
+        metadata.artist = await text(.commonIdentifierArtist)
+        metadata.album = await text(.commonIdentifierAlbumName)
+        if let tag = AVMetadataItem.metadataItems(from: tags, filteredByIdentifier: .commonIdentifierArtwork).first,
+           let data = try? await tag.load(.dataValue), data.count <= 8 * 1024 * 1024 {
+            let thumbnail = await Task.detached(priority: .utility) { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                let options = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 512
+                ] as CFDictionary
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+            }.value
+            if let thumbnail {
+                let size = CGSize(width: thumbnail.width, height: thumbnail.height)
+                metadata.artwork = MPMediaItemArtwork(boundsSize: size) { requestedSize in
+                    NSImage(cgImage: thumbnail, size: requestedSize)
+                }
+            }
+        }
+        guard loadGeneration == generation, player.currentItem === item else { return }
+        audioNowPlayingMetadata = metadata
     }
 
     private func systemAudioDetails(for track: AVAssetTrack) async -> (layout: String, codec: String) {

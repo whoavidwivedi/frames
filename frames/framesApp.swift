@@ -79,6 +79,7 @@ final class FramesNowPlaying {
     struct State: Equatable {
         let url: URL
         let title: String
+        let audioMetadata: AudioNowPlayingMetadata
         let duration: Double
         let rate: Float
         let isPlaying: Bool
@@ -92,7 +93,9 @@ final class FramesNowPlaying {
         init?(engine: VideoPlayerEngine, queue: FileOpenQueue) {
             guard let url = engine.currentURL, engine.playbackError == nil, !engine.hasEnded else { return nil }
             self.url = url
-            title = engine.metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : engine.metadata.title
+            audioMetadata = engine.isAudioOnly ? engine.audioNowPlayingMetadata : AudioNowPlayingMetadata()
+            let fallbackTitle = engine.metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : engine.metadata.title
+            title = audioMetadata.title ?? fallbackTitle
             duration = engine.duration.isFinite ? engine.duration : 0
             rate = min(max(engine.playbackRate, 0.25), 4)
             isPlaying = engine.isPlaying
@@ -148,6 +151,9 @@ final class FramesNowPlaying {
             MPNowPlayingInfoPropertyDefaultPlaybackRate: state.rate,
             MPNowPlayingInfoPropertyPlaybackRate: running ? state.rate : 0
         ]
+        if let artist = state.audioMetadata.artist { info[MPMediaItemPropertyArtist] = artist }
+        if let album = state.audioMetadata.album { info[MPMediaItemPropertyAlbumTitle] = album }
+        if let artwork = state.audioMetadata.artwork { info[MPMediaItemPropertyArtwork] = artwork }
         if state.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = state.duration }
         if engine.currentTime.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = engine.currentTime }
         center.nowPlayingInfo = info
