@@ -1385,6 +1385,15 @@ final class FramesTests: XCTestCase {
             XCTAssertEqual(engine.selectedAudioTrack?.formatDescription, label, ext)
             XCTAssertEqual(engine.duration, 0.5, accuracy: 0.01, ext)
 
+            // The FLAC fixture's final encoded block starts at 0.480 s.
+            let tailTime = 0.49
+            engine.seek(to: tailTime, exact: true)
+            let seekDeadline = ContinuousClock.now + .seconds(5)
+            while abs(engine.player.currentTime().seconds - tailTime) > 0.005,
+                  engine.playbackError == nil, ContinuousClock.now < seekDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(engine.player.currentTime().seconds, tailTime, accuracy: 0.005, ext)
             engine.play()
             let endDeadline = ContinuousClock.now + .seconds(5)
             while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < endDeadline {
