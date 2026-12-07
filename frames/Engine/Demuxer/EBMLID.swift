@@ -115,6 +115,7 @@ nonisolated public enum EBMLID: UInt64, Sendable {
     case block = 0xA1
     case blockDuration = 0x9B
     case referenceBlock = 0xFB
+    case discardPadding = 0x75A2
 
     /// Identifies whether this element ID is a Master Element containing child elements.
     public var isMasterElement: Bool {

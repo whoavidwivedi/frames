@@ -30,6 +30,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     private var fileDescriptor: Int32 = -1
     public let fileSize: UInt64
 
+    private(set) var segmentTitle: String?
     public private(set) var docType: String = ""
     public private(set) var duration: Double = 0.0
     public private(set) var timestampScale: UInt64 = 1_000_000 // Default 1ms in nanoseconds
@@ -59,7 +60,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             }
     }
     public var audioTracks: [DemuxedTrack] {
-        tracks.values.filter { $0.isAudio }
+        tracks.values.filter { $0.isAudio }.sorted { $0.trackNumber < $1.trackNumber }
     }
     public var subtitleTracks: [DemuxedTrack] {
         tracks.values.filter { $0.isSubtitle }
@@ -86,6 +87,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     private var currentClusterTimestamp: Int64 = 0
     private var currentOffset: UInt64 = 0
     private var activeClusterOffset: UInt64 = 0
+    private static let maximumReadSize = 64 * 1024 * 1024
     private let readBufferCapacity: Int = 1024 * 1024 // 1 MB chunk buffer
     private var buffer = Data()
     private var bufferFileOffset: UInt64 = 0
@@ -175,7 +177,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                 if EBMLID(rawValue: childId.value) == .timestamp {
                     if let childLen = mkvSafeInt(childSz.value),
                        childLen <= chRead - childPayloadOff,
-                       let tsInt = EBMLVint.parseInt(from: raw, offset: childPayloadOff, length: childLen) {
+                       let tsInt = EBMLVint.parseUInt(from: raw, offset: childPayloadOff, length: childLen) {
                         return Double(tsInt) * scale
                     }
                     break
@@ -237,7 +239,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                                 if EBMLID(rawValue: childId.value) == .timestamp {
                                     if let childLen = mkvSafeInt(childSz.value),
                                        childLen <= chRead - childPayloadOff,
-                                       let tsInt = EBMLVint.parseInt(from: raw, offset: childPayloadOff, length: childLen) {
+                                       let tsInt = EBMLVint.parseUInt(from: raw, offset: childPayloadOff, length: childLen) {
                                         clusterTimeSecs = Double(tsInt) * scale
                                     }
                                     break
@@ -415,21 +417,24 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
 
     private func readElement(at offset: UInt64) -> ElementHeader? {
         guard offset < fileSize else { return nil }
-        guard let headerData = try? readBytes(offset: offset, length: 16), !headerData.isEmpty else { return nil }
+        guard let headerData = try? readBytes(offset: offset, length: Int(min(16, fileSize - offset))), !headerData.isEmpty else { return nil }
 
         return headerData.withUnsafeBytes { rawPtr -> ElementHeader? in
             guard let idVint = EBMLVint.parseElementID(from: rawPtr, offset: 0) else { return nil }
             guard let sizeVint = EBMLVint.parseDataSize(from: rawPtr, offset: idVint.length) else { return nil }
 
             let totalHeaderLen = idVint.length + sizeVint.length
-            let payloadOffset = mkvCheckedAdd(offset, UInt64(totalHeaderLen)) ?? fileSize
+            let payloadOffset = offset + UInt64(totalHeaderLen)
+            let remaining = fileSize - payloadOffset
+            let payloadSize = sizeVint.isUnknownSize ? remaining : sizeVint.value
+            guard payloadSize <= remaining else { return nil }
             let ebmlID = EBMLID(rawValue: idVint.value) ?? .void
 
             return ElementHeader(
                 id: ebmlID,
                 rawID: idVint.value,
                 payloadOffset: payloadOffset,
-                payloadSize: sizeVint.isUnknownSize ? mkvClampedDiff(fileSize, payloadOffset) : sizeVint.value,
+                payloadSize: payloadSize,
                 totalHeaderSize: totalHeaderLen
             )
         }
@@ -471,6 +476,11 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                     if let d = EBMLVint.parseFloat(from: raw, offset: cursor, length: elemLen) {
                         // Duration in EBML is in timestampScale units
                         self.duration = (d * Double(timestampScale)) / 1_000_000_000.0
+                    }
+                case EBMLID.title.rawValue where segmentTitle == nil && elemLen <= 4096:
+                    if let value = String(bytes: raw[cursor..<(cursor + elemLen)], encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                        segmentTitle = value
                     }
                 default:
                     break
@@ -713,6 +723,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
         var codecID: String = ""
         var codecPrivate: Data? = nil
         var defaultDurationNs: UInt64? = nil
+        var codecDelayNs: UInt64 = 0
+        var seekPreRollNs: UInt64 = 0
         var name: String? = nil
         var language: String? = nil
         var isDefault: Bool = true
@@ -752,6 +764,10 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                 codecPrivate = Data(bytes: raw.baseAddress!.advanced(by: cursor), count: elemLen)
             case EBMLID.defaultDuration.rawValue:
                 defaultDurationNs = EBMLVint.parseUInt(from: raw, offset: cursor, length: elemLen)
+            case EBMLID.codecDelay.rawValue:
+                codecDelayNs = EBMLVint.parseUInt(from: raw, offset: cursor, length: elemLen) ?? 0
+            case EBMLID.seekPreRoll.rawValue:
+                seekPreRollNs = EBMLVint.parseUInt(from: raw, offset: cursor, length: elemLen) ?? 0
             case EBMLID.name.rawValue:
                 name = EBMLVint.parseString(from: raw, offset: cursor, length: elemLen)
             case EBMLID.language.rawValue:
@@ -810,6 +826,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             sampleRate: sampleRate,
             channels: channels,
             bitDepth: bitDepth,
+            codecDelayNs: codecDelayNs,
+            seekPreRollNs: seekPreRollNs,
             name: name,
             language: language,
             isDefault: isDefault,
@@ -1060,7 +1078,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                     // Cluster timestamp
                     let tsData = try readBytes(offset: elem.payloadOffset, length: Int(elem.payloadSize))
                     tsData.withUnsafeBytes { raw in
-                        self.currentClusterTimestamp = EBMLVint.parseInt(from: raw, offset: 0, length: Int(elem.payloadSize)) ?? 0
+                        self.currentClusterTimestamp = EBMLVint.parseUInt(from: raw, offset: 0, length: Int(elem.payloadSize)).flatMap(Int64.init(exactly:)) ?? 0
                     }
                     let clusterSecs = Double(self.currentClusterTimestamp) * self.timestampScaleSeconds
                     recordCluster(timeSeconds: clusterSecs, offset: activeClusterOffset)
@@ -1117,6 +1135,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             var blockData: Data? = nil
             var hasReferenceBlock = false
             var blockDuration: UInt64? = nil
+            var discardPaddingNs: Int64 = 0
 
             while cursor < raw.count {
                 guard let idVint = EBMLVint.parseElementID(from: raw, offset: cursor) else { break }
@@ -1131,6 +1150,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                     hasReferenceBlock = true
                 } else if idVint.value == EBMLID.blockDuration.rawValue {
                     blockDuration = EBMLVint.parseUInt(from: raw, offset: cursor, length: elemLen)
+                } else if idVint.value == EBMLID.discardPadding.rawValue {
+                    discardPaddingNs = EBMLVint.parseInt(from: raw, offset: cursor, length: elemLen) ?? 0
                 }
                 cursor += elemLen
             }
@@ -1138,6 +1159,24 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
             guard let bData = blockData else { return [] }
             let isKeyframe = !hasReferenceBlock
             var pkts = parseBlock(data: bData, isSimpleBlock: false, fileOffset: fileOffset, explicitKeyframe: isKeyframe, clusterTimestamp: clusterTimestamp)
+            if let trackNumber = pkts.first?.trackNumber, tracks[trackNumber]?.isOpus == true {
+                // DiscardPadding covers the entire block, including all laces.
+                let padding = Double(discardPaddingNs) / 1_000_000_000
+                var remaining = abs(padding)
+                let indices = padding < 0 ? Array(pkts.indices) : Array(pkts.indices.reversed())
+                for index in indices where remaining > 0 {
+                    let packet = pkts[index]
+                    let trim = min(remaining, packet.duration ?? 0)
+                    remaining -= trim
+                    pkts[index] = DemuxedPacket(
+                        trackNumber: packet.trackNumber, pts: packet.pts, dts: packet.dts,
+                        duration: packet.duration, isKeyframe: packet.isKeyframe,
+                        isDiscardable: packet.isDiscardable, data: packet.data, fileOffset: packet.fileOffset,
+                        leadingAudioTrim: padding < 0 ? trim : 0, trailingAudioTrim: padding > 0 ? trim : 0
+                    )
+                }
+                return pkts
+            }
             if let dur = blockDuration {
                 let durSecs = (Double(dur) * Double(timestampScale)) / 1_000_000_000.0
                 pkts = pkts.map { p in
@@ -1184,7 +1223,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
 
             // Absolute PTS in seconds
             let clusterTs = clusterTimestamp ?? currentClusterTimestamp
-            let absTimeTicks = clusterTs + Int64(relTime)
+            let (absTimeTicks, overflow) = clusterTs.addingReportingOverflow(Int64(relTime))
+            guard !overflow else { return [] }
             let basePts = (Double(absTimeTicks) * Double(timestampScale)) / 1_000_000_000.0
 
             let lacing = (flags & 0x06) >> 1
@@ -1316,10 +1356,20 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     // MARK: - Fast Seeking
     /// Instantaneous O(log N) seek to target timestamp in seconds.
     public func seek(to targetSeconds: Double) {
+        seek(to: targetSeconds, audioTrackNumber: nil)
+    }
+
+    func seek(to targetSeconds: Double, audioTrackNumber: UInt64?) {
         ioLock.lock()
         defer { ioLock.unlock() }
 
-        let clampedTarget = max(0.0, min(targetSeconds, duration > 0 ? duration : targetSeconds))
+        guard targetSeconds.isFinite else { return }
+        let audibleTarget = max(0, min(targetSeconds, duration > 0 ? duration : targetSeconds))
+        let audio = audioTrackNumber.flatMap { tracks[$0] }
+        let needsPreroll = audio?.isOpus == true && (audio?.seekPreRollNs ?? 0) > 0
+        let preroll = Double(audio?.seekPreRollNs ?? 0) / 1_000_000_000
+        let codecDelay = Double(audio?.codecDelayNs ?? 0) / 1_000_000_000
+        let clampedTarget = needsPreroll ? max(0, min(audibleTarget, audibleTarget + codecDelay - preroll)) : audibleTarget
 
         // Prefer video track cue points so seek lands on video keyframe cluster
         let targetTrackNumber = videoTracks.first?.trackNumber
@@ -1380,6 +1430,10 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                         parsedTS = clampedTarget
                     }
                     recordCluster(timeSeconds: parsedTS, offset: resynced)
+                    if needsPreroll && parsedTS > clampedTarget {
+                        self.currentOffset = findClosestCachedCluster(targetSeconds: clampedTarget)?.offset
+                            ?? firstClusterOffset ?? segmentDataOffset
+                    }
                 } else if let cached = findClosestCachedCluster(targetSeconds: clampedTarget) {
                     self.currentOffset = cached.offset
                 } else {
@@ -1461,45 +1515,34 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
 
     // MARK: - Buffered I/O Engine
     private func readBytes(offset: UInt64, length: Int) throws -> Data {
-        return autoreleasepool {
-            guard length > 0, let end = mkvCheckedAdd(offset, UInt64(length)), end <= fileSize else { return Data() }
+        try autoreleasepool {
+            guard length > 0 else { return Data() }
+            guard length <= Self.maximumReadSize else { throw DemuxerError.readLimitExceeded }
+            guard let end = mkvCheckedAdd(offset, UInt64(length)), end <= fileSize else {
+                throw DemuxerError.temporaryReadFailure
+            }
 
             if length >= Self.burstChunkSize {
                 adviseBurstPrefetch(offset: offset, length: length)
             }
 
-            // True hardware zero-copy slicing backed by mapped virtual memory
-            if let region = mappedRegion {
-                let start = Int(offset)
-                let end = start + length
-                if start >= 0 && end <= region.size {
-                    let ptr = region.pointer.advanced(by: start)
-                    return Data(bytesNoCopy: ptr, count: length, deallocator: .custom { [region] _, _ in
-                        _ = region
-                    })
-                }
-            }
-
-            // If requested region is inside current buffer, slice directly without disk I/O
+            // Use owned bytes for parsing and decoding. Memory-mapped pages
+            // can fault if the open file is truncated after a read returns.
             if offset >= bufferFileOffset,
-                let end = mkvCheckedAdd(offset, UInt64(length)),
-                let bufferEnd = mkvCheckedAdd(bufferFileOffset, UInt64(buffer.count)),
-                end <= bufferEnd {
+               let bufferEnd = mkvCheckedAdd(bufferFileOffset, UInt64(buffer.count)), end <= bufferEnd {
                 let localOffset = Int(offset - bufferFileOffset)
                 return buffer.subdata(in: localOffset..<(localOffset + length))
             }
 
+            let windowLength = length <= readBufferCapacity
+                ? Int(min(UInt64(readBufferCapacity), fileSize - offset)) : length
+            let chunk = readPOSIX(fd: fileDescriptor, offset: offset, length: windowLength)
+            guard chunk.count >= length else { throw DemuxerError.temporaryReadFailure }
             if length <= readBufferCapacity {
-                let chunkToRead = max(length, readBufferCapacity)
-                let actualToRead = min(chunkToRead, Int(mkvClampedDiff(fileSize, offset)))
-                let newChunk = readPOSIX(fd: fileDescriptor, offset: offset, length: actualToRead)
-                self.buffer = newChunk
-                self.bufferFileOffset = offset
-                return newChunk.prefix(length)
-            } else {
-                // For oversized payloads (e.g. 4K high-bitrate intra frames, Cues table), read directly without intermediate copies
-                return readPOSIX(fd: fileDescriptor, offset: offset, length: length)
+                buffer = chunk
+                bufferFileOffset = offset
             }
+            return chunk.prefix(length)
         }
     }
 
@@ -1525,7 +1568,8 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
         let bufferChunkSize = 128 * 1024 // 128 KB chunk buffer
 
         func readBuffered(offset: UInt64, length: Int) -> Data? {
-            guard length > 0, let end = mkvCheckedAdd(offset, UInt64(length)), end <= limit else { return nil }
+            guard length > 0, length <= Self.maximumReadSize,
+                  let end = mkvCheckedAdd(offset, UInt64(length)), end <= limit else { return nil }
             if offset >= readBufferOffset,
                let end = mkvCheckedAdd(offset, UInt64(length)),
                let bufferEnd = mkvCheckedAdd(readBufferOffset, UInt64(readBuffer.count)),
@@ -1554,7 +1598,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                 } else if elem.id == .timestamp {
                     if let tsData = readBuffered(offset: elem.payloadOffset, length: Int(elem.payloadSize)) {
                         tsData.withUnsafeBytes { raw in
-                            clusterTime = EBMLVint.parseInt(from: raw, offset: 0, length: Int(elem.payloadSize)) ?? 0
+                            clusterTime = EBMLVint.parseUInt(from: raw, offset: 0, length: Int(elem.payloadSize)).flatMap(Int64.init(exactly:)) ?? 0
                         }
                     }
                 } else if elem.id == .simpleBlock || elem.id == .block {
@@ -1659,4 +1703,5 @@ nonisolated public enum DemuxerError: Error {
     /// network-volume error). Callers should retry rather than treat this as
     /// a permanent end of stream.
     case temporaryReadFailure
+    case readLimitExceeded
 }

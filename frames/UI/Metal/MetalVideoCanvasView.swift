@@ -301,7 +301,12 @@ public final class NativeMetalView: NSView {
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
         if let window {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowScreenDidChange(_:)),
+                name: NSWindow.didChangeScreenNotification, object: window
+            )
             NotificationCenter.default.addObserver(
                 self, selector: #selector(windowOcclusionDidChange(_:)),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window
@@ -318,6 +323,7 @@ public final class NativeMetalView: NSView {
         sampleBufferDisplayLayer?.contentsScale = scale
         if window != nil {
             startDisplayLink()
+            updateFrameRateCadence()
         } else {
             stopDisplayLink()
         }
@@ -336,6 +342,10 @@ public final class NativeMetalView: NSView {
 
     @objc private func windowOcclusionDidChange(_ notification: Notification) {
         presentationVisibilityDidChange()
+    }
+
+    @objc private func windowScreenDidChange(_ notification: Notification) {
+        updateFrameRateCadence()
     }
 
     weak var playbackPipeline: PlaybackPipeline? {
@@ -366,7 +376,10 @@ public final class NativeMetalView: NSView {
 
     private func presentationVisibilityDidChange() {
         let visible = isVideoPresentationVisible
-        playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: visible)
+        playbackPipeline?.setVideoSurface(ObjectIdentifier(self), visible: visible) { [weak self] in
+            guard let display = self?.sampleBufferDisplayLayer, !display.isHidden else { return nil }
+            return display.sampleBufferRenderer.displayedPixelBuffer()
+        }
         displayLink?.isPaused = !isPlaying || (!visible && playbackPipeline != nil)
         displaySleep.setActive(isPlaying && visible && currentBuffer != nil)
         if !visible { needsRender = true }
@@ -435,37 +448,39 @@ public final class NativeMetalView: NSView {
     private func updateFrameRateCadence() {
         guard let link = displayLink else { return }
         let settings = SettingsManager.shared
-        let isLowBattery = settings.batterySaverGuardEnabled && settings.isBatteryBelowTwentyPercent
+        let screenRate = window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+        link.preferredFrameRateRange = Self.presentationCadence(
+            framesPerSecond: videoFrameRate, displayMaximum: Float(screenRate),
+            proMotionSync: settings.proMotionSyncEnabled,
+            conserveBattery: settings.batterySaverGuardEnabled && settings.isBatteryBelowTwentyPercent
+        )
+    }
 
-        if settings.proMotionSyncEnabled && !isLowBattery {
-            let fps = videoFrameRate
-            if fps > 23.0 && fps < 25.0 {
-                // 24fps cinema cadence on ProMotion: 48Hz (2:2 pulldown) or 24Hz
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 48)
-            } else if fps >= 25.0 && fps < 35.0 {
-                // 25fps / 30fps standard video: 60Hz
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            } else if fps >= 55.0 && fps <= 65.0 {
-                // 60fps high frame rate: 60Hz
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-            } else if fps > 100.0 {
-                // 120fps high-refresh rate: 120Hz
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            } else {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            }
-        } else if isLowBattery {
-            // Power saver on low battery: down-clock cadence to match video or drop to 30Hz
-            let fps = videoFrameRate
-            if fps <= 30.0 {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
-            } else {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            }
-        } else {
-            // ProMotion sync disabled in settings: standard 60Hz cap
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    static func presentationCadence(framesPerSecond: Float, displayMaximum: Float,
+                                    proMotionSync: Bool, conserveBattery: Bool) -> CAFrameRateRange {
+        let displayRate = displayMaximum.isFinite && displayMaximum > 0 ? displayMaximum : 60
+        let ceiling = proMotionSync ? displayRate : min(60, displayRate)
+        let sourceRate = framesPerSecond.isFinite && framesPerSecond > 0 ? framesPerSecond : 60
+        let needed = min(ceiling, sourceRate.rounded(.up))
+
+        if conserveBattery {
+            // Select a divisor of the display refresh rate so a 60 Hz panel
+            // can use 30 Hz for film without limiting a 120 fps stream to 60.
+            let minimum = max(needed, min(20, ceiling))
+            let divisor = max(1, (displayRate / minimum).rounded(.down))
+            let preferred = min(ceiling, displayRate / divisor)
+            return CAFrameRateRange(minimum: preferred, maximum: preferred, preferred: preferred)
         }
+
+        var preferred = min(ceiling, 60)
+        if proMotionSync, (23..<25).contains(sourceRate), displayRate >= 96 {
+            preferred = 48
+        } else if needed > preferred {
+            preferred = ceiling
+        }
+        let minimum = min(preferred, max(needed, min(24, ceiling)))
+        let maximum = max(preferred, min(ceiling, 60))
+        return CAFrameRateRange(minimum: minimum, maximum: maximum, preferred: preferred)
     }
 
     private func startDisplayLink() {

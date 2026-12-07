@@ -11,7 +11,7 @@ import AVFoundation
 import AudioToolbox
 
 nonisolated struct ScheduledAudioBuffers {
-    private var generation: UInt64 = 0
+    private(set) var generation: UInt64 = 0
     private(set) var count = 0
 
     mutating func register() -> UInt64 {
@@ -68,6 +68,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     private var lastScheduledPTS: Double = 0.0
     private var cachedMasterTime: Double = -1
     private var cachedMasterTimeDate: CFAbsoluteTime = 0
+    private var configurationObserver: NSObjectProtocol?
     
     // MARK: - Lifecycle
     
@@ -101,9 +102,23 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     }
 
     deinit {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
         // The last owner can release the bridge on outputQueue itself.
         playerNode.stop()
         audioEngine.stop()
+    }
+
+    func observeOutputConfigurationChanges(_ handler: @escaping @Sendable (AudioEngineBridge) -> Void) {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: nil
+        ) { [weak self] _ in
+            if let self { handler(self) }
+        }
     }
 
     private func setupAudioEngine() throws {
@@ -126,8 +141,9 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
     /// Translates an elementary demuxed packet into uncompressed PCM and schedules it for DAC playback.
     public func process(packet: DemuxedPacket) {
         autoreleasepool {
-            guard let pcm = decoder?.decode(packet: packet) else { return }
-            scheduleBuffer(pcm, pts: packet.pts)
+            guard let decoder, let pcm = decoder.decode(packet: packet),
+                  let pts = decoder.presentationTime(for: packet, trimming: pcm) else { return }
+            scheduleBuffer(pcm, pts: pts)
         }
     }
     
@@ -297,7 +313,7 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         lastScheduledPTS = pts
         hasAnchored = false
         hasScheduledFirstBuffer = false
-        minimumSeekPTS = max(0.0, pts - 0.035)
+        minimumSeekPTS = max(0, track.isOpus && track.seekPreRollNs > 0 ? pts : pts - 0.035)
         cachedMasterTimeDate = 0
         
         if isPlaying {
@@ -322,8 +338,26 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
 
     // MARK: - Buffer Scheduling
     
+    static func trimPreroll(_ pcm: AVAudioPCMBuffer, pts: Double, minimumPTS: Double) -> Double? {
+        let rate = pcm.format.sampleRate
+        let frames = Int(pcm.frameLength)
+        let offset = (minimumPTS - pts) * rate
+        if offset <= 0 { return pts }
+        // Quantize tiny floating-point errors before moving to the next sample.
+        let trim = (offset - 1e-8).rounded(.up)
+        guard trim.isFinite, trim < Double(frames), let channels = pcm.floatChannelData else { return nil }
+        let firstFrame = max(0, Int(trim))
+        let remaining = frames - firstFrame
+        for channel in 0..<Int(pcm.format.channelCount) {
+            memmove(channels[channel], channels[channel] + firstFrame, remaining * MemoryLayout<Float>.stride)
+        }
+        pcm.frameLength = AVAudioFrameCount(remaining)
+        return max(minimumPTS, pts + Double(firstFrame) / rate)
+    }
+
     /// Uses the negotiated PCM format (including channel layout) and first-sample PTS.
-    public func scheduleBuffer(_ pcmBuffer: AVAudioPCMBuffer, pts: Double, discontinuity: Bool = false) {
+    public func scheduleBuffer(_ pcmBuffer: AVAudioPCMBuffer, pts presentationTime: Double, discontinuity: Bool = false) {
+        var pts = presentationTime
         guard pts.isFinite, pcmBuffer.frameLength > 0, pcmBuffer.format == outputFormat else { return }
         lock.lock()
         guard !outputFailed else {
@@ -333,8 +367,12 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
         if discontinuity { resetPlayerLocked(to: pts) }
         // Guard against pre-seek audio packets from earlier in the cluster
         if pts < minimumSeekPTS {
-            lock.unlock()
-            return
+            guard track.isOpus, track.seekPreRollNs > 0,
+                  let trimmedPTS = Self.trimPreroll(pcmBuffer, pts: pts, minimumPTS: minimumSeekPTS) else {
+                lock.unlock()
+                return
+            }
+            pts = trimmedPTS
         }
         if !hasScheduledFirstBuffer {
             anchorPts = pts
@@ -359,6 +397,12 @@ nonisolated public final class AudioEngineBridge: @unchecked Sendable {
             wake?()
         }
         lock.unlock()
+    }
+
+    var schedulingGeneration: UInt64 {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        return scheduledBuffers.generation
     }
 
     func hasPendingPlayback(at mediaTime: Double) -> Bool {

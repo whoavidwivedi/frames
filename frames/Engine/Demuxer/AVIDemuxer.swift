@@ -26,6 +26,7 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
         let start: Double
         let secondsPerUnit: Double
         let blockAlign: Int
+        var hasUnsupportedPackets = false
         var units = 0
         var samples: [Sample] = []
         var cursor = 0
@@ -40,25 +41,26 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
     let subtitleTracks: [DemuxedTrack] = []
 
     private let lock = NSLock()
-    private var file: Data?
+    private var file: FileHandle?
     private var streams: [Stream]
 
     init(url: URL) throws {
-        let data = try Data(contentsOf: url, options: .alwaysMapped)
-        let tracks = try data.withUnsafeBytes { bytes in
-            var reader = Reader(bytes: bytes)
-            return try reader.index()
-        }
-        file = data
-        fileSize = UInt64(data.count)
+        let source = try FileHandle(forReadingFrom: url)
+        let length = try source.seekToEnd()
+        guard let count = Int(exactly: length) else { throw ReadError.indexLimit }
+        var reader = Reader(file: source, length: count)
+        let tracks = try reader.index()
+        file = source
+        fileSize = length
         streams = tracks
         videoTracks = tracks.map(\.track).filter(\.isVideo)
         audioTracks = tracks.map(\.track).filter(\.isAudio)
-        duration = tracks.map(\.endTime).max() ?? 0
+        duration = tracks.filter { !$0.samples.isEmpty }.map(\.endTime).max() ?? 0
     }
 
     func close() {
         lock.withLock {
+            try? file?.close()
             file = nil
             streams.removeAll()
         }
@@ -81,7 +83,7 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
     }
 
     func nextPacket() throws -> DemuxedPacket? {
-        lock.withLock {
+        try lock.withLock {
             guard let file else { return nil }
             var selected: Int?
             var earliest = Double.infinity
@@ -94,52 +96,77 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
             }
             guard let i = selected else { return nil }
             let sample = streams[i].samples[streams[i].cursor]
+            try file.seek(toOffset: UInt64(sample.range.lowerBound))
+            guard let bytes = try file.read(upToCount: sample.range.count), bytes.count == sample.range.count else {
+                throw ReadError.malformed
+            }
             streams[i].cursor += 1
             return DemuxedPacket(trackNumber: streams[i].track.trackNumber, pts: sample.pts,
                                  dts: sample.pts, duration: sample.duration, isKeyframe: true,
-                                 data: file.subdata(in: sample.range), fileOffset: UInt64(sample.range.lowerBound))
+                                 data: bytes, fileOffset: UInt64(sample.range.lowerBound))
         }
     }
 
     private struct Reader {
-        let bytes: UnsafeRawBufferPointer
+        let file: FileHandle
+        let length: Int
         var streams: [Stream] = []
         var streamCount = 0
         var packetCount = 0
+        private var buffer = Data()
+        private var bufferStart = 0
 
-        func u16(_ offset: Int) -> Int {
-            Int(UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self)))
+        init(file: FileHandle, length: Int) {
+            self.file = file
+            self.length = length
         }
 
-        func u32(_ offset: Int) -> Int {
-            Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+        private mutating func value<T: FixedWidthInteger>(_ offset: Int, as type: T.Type) throws -> T {
+            let size = MemoryLayout<T>.size
+            guard offset >= 0, offset <= length - size else { throw ReadError.malformed }
+            if offset < bufferStart || offset - bufferStart > buffer.count - size {
+                try file.seek(toOffset: UInt64(offset))
+                buffer = try file.read(upToCount: min(4096, length - offset)) ?? Data()
+                bufferStart = offset
+            }
+            let index = offset - bufferStart
+            guard index <= buffer.count - size else { throw ReadError.malformed }
+            return buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: index, as: type) }
         }
 
-        func id(_ offset: Int) -> FourCC {
-            FourCC(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+        mutating func u16(_ offset: Int) throws -> Int {
+            Int(UInt16(littleEndian: try value(offset, as: UInt16.self)))
+        }
+
+        mutating func u32(_ offset: Int) throws -> Int {
+            Int(UInt32(littleEndian: try value(offset, as: UInt32.self)))
+        }
+
+        mutating func id(_ offset: Int) throws -> FourCC {
+            FourCC(UInt32(bigEndian: try value(offset, as: UInt32.self)))
         }
 
         // RIFF lengths exclude both the eight-byte header and the WORD padding.
-        func chunk(at offset: Int, end: Int) throws -> (id: FourCC, payload: Range<Int>, next: Int) {
+        mutating func chunk(at offset: Int, end: Int) throws -> (id: FourCC, payload: Range<Int>, next: Int) {
             guard end - offset >= 8 else { throw ReadError.malformed }
             let start = offset + 8
-            let size = u32(offset + 4)
+            let size = try u32(offset + 4)
             let padded = size + size % 2
             guard padded <= end - start else { throw ReadError.malformed }
-            return (id(offset), start..<(start + size), start + padded)
+            return (try id(offset), start..<(start + size), start + padded)
         }
 
         mutating func index() throws -> [Stream] {
             var offset = 0
-            while offset < bytes.count {
-                let riff = try chunk(at: offset, end: bytes.count)
+            while offset < length {
+                let riff = try chunk(at: offset, end: length)
                 guard riff.id == "RIFF", riff.payload.count >= 4,
-                      id(riff.payload.lowerBound) == (offset == 0 ? "AVI " : "AVIX") else { throw ReadError.malformed }
+                      try id(riff.payload.lowerBound) == (offset == 0 ? "AVI " : "AVIX") else { throw ReadError.malformed }
                 var cursor = riff.payload.lowerBound + 4
                 while cursor < riff.payload.upperBound {
                     let part = try chunk(at: cursor, end: riff.payload.upperBound)
                     if part.id == "LIST", part.payload.count >= 4 {
-                        let kind = id(part.payload.lowerBound)
+                        let kind = try id(part.payload.lowerBound)
                         let children = part.payload.dropFirst(4)
                         if kind == "hdrl" { try readHeader(children) }
                         if kind == "movi" { try readMovie(children, allowRecords: true) }
@@ -149,14 +176,14 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
                 offset = riff.next
             }
             guard streams.contains(where: { $0.track.isVideo && !$0.samples.isEmpty }) else { throw ReadError.unsupported }
-            return streams.filter { !$0.samples.isEmpty }
+            return streams.filter { !$0.samples.isEmpty || $0.hasUnsupportedPackets }
         }
 
         mutating func readHeader(_ range: Range<Int>) throws {
             var cursor = range.lowerBound
             while cursor < range.upperBound {
                 let list = try chunk(at: cursor, end: range.upperBound)
-                if list.id == "LIST", list.payload.count >= 4, id(list.payload.lowerBound) == "strl" {
+                if list.id == "LIST", list.payload.count >= 4, try id(list.payload.lowerBound) == "strl" {
                     guard streamCount < 100 else { throw ReadError.unsupported }
                     let number = UInt64(streamCount)
                     streamCount += 1
@@ -166,7 +193,7 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
             }
         }
 
-        func readStream(_ range: Range<Int>, number: UInt64) throws -> Stream? {
+        mutating func readStream(_ range: Range<Int>, number: UInt64) throws -> Stream? {
             var header: Range<Int>?
             var format: Range<Int>?
             var cursor = range.lowerBound
@@ -178,18 +205,18 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
             }
             guard let header, header.count >= 48 else { throw ReadError.malformed }
             let h = header.lowerBound
-            let kind = id(h)
+            let kind = try id(h)
             guard kind == "vids" || kind == "auds" else { return nil }
-            guard let format, u32(h + 20) > 0, u32(h + 24) > 0 else { throw ReadError.malformed }
+            guard let format, try u32(h + 20) > 0, try u32(h + 24) > 0 else { throw ReadError.malformed }
             let f = format.lowerBound
-            let tick = Double(u32(h + 20)) / Double(u32(h + 24))
-            let start = Double(u32(h + 28)) * tick
+            let tick = Double(try u32(h + 20)) / Double(try u32(h + 24))
+            let start = Double(try u32(h + 28)) * tick
             if kind == "vids" {
-                guard format.count >= 40, u32(f) >= 40 else { throw ReadError.malformed }
-                let codec = id(f + 16).description.uppercased()
+                guard format.count >= 40, try u32(f) >= 40 else { throw ReadError.malformed }
+                let codec = try id(f + 16).description.uppercased()
                 guard ["MJPG", "JPEG", "DMB1"].contains(codec) else { throw ReadError.unsupported }
-                let width = u32(f + 4)
-                let height = u32(f + 8)
+                let width = try u32(f + 4)
+                let height = try u32(f + 8)
                 guard (1...32768).contains(width), (1...32768).contains(height) else { throw ReadError.unsupported }
                 let track = DemuxedTrack(trackNumber: number, type: .video, codecID: "jpeg",
                                          pixelWidth: width, pixelHeight: height,
@@ -197,15 +224,23 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
                 return Stream(track: track, start: start, secondsPerUnit: tick, blockAlign: 0)
             }
             guard format.count >= 16 else { throw ReadError.malformed }
-            let tag = u16(f)
-            let channels = u16(f + 2)
-            let rate = u32(f + 4)
-            let align = u16(f + 12)
-            let bits = u16(f + 14)
-            guard (tag == 1 && [16, 24, 32].contains(bits)) || (tag == 3 && bits == 32),
-                  (1...32).contains(channels), (1...768000).contains(rate), align == channels * (bits / 8)
-            else { throw ReadError.unsupported }
-            let track = DemuxedTrack(trackNumber: number, type: .audio, codecID: tag == 3 ? "A_PCM/FLOAT/IEEE" : "A_PCM/INT/LIT",
+            let tag = try u16(f)
+            let channels = try u16(f + 2)
+            let rate = try u32(f + 4)
+            let align = try u16(f + 12)
+            let bits = try u16(f + 14)
+            guard (1...32).contains(channels), (1...768000).contains(rate) else { throw ReadError.malformed }
+            let supportedPCM = (tag == 1 && [8, 16, 24, 32].contains(bits)) || (tag == 3 && bits == 32)
+            guard supportedPCM else {
+                let codec = String(format: "WAVE format 0x%04X", tag)
+                let track = DemuxedTrack(trackNumber: number, type: .audio, codecID: codec,
+                                         sampleRate: Double(rate), channels: channels, bitDepth: bits)
+                return Stream(track: track, start: start, secondsPerUnit: tick, blockAlign: 0)
+            }
+            guard align == channels * (bits / 8) else { throw ReadError.malformed }
+            // RIFF PCM uses offset binary for 8-bit samples and signed integers at higher depths.
+            let codec = bits == 8 ? "raw " : (tag == 3 ? "A_PCM/FLOAT/IEEE" : "A_PCM/INT/LIT")
+            let track = DemuxedTrack(trackNumber: number, type: .audio, codecID: codec,
                                      sampleRate: Double(rate), channels: channels, bitDepth: bits)
             return Stream(track: track, start: start, secondsPerUnit: 1.0 / Double(rate), blockAlign: align)
         }
@@ -214,11 +249,11 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
             var cursor = range.lowerBound
             while cursor < range.upperBound {
                 let part = try chunk(at: cursor, end: range.upperBound)
-                if part.id == "LIST", allowRecords, part.payload.count >= 4, id(part.payload.lowerBound) == "rec " {
+                if part.id == "LIST", allowRecords, part.payload.count >= 4, try id(part.payload.lowerBound) == "rec " {
                     try readMovie(part.payload.dropFirst(4), allowRecords: false)
                 } else {
-                    let tens = Int(bytes[cursor]) - 48
-                    let ones = Int(bytes[cursor + 1]) - 48
+                    let tens = Int(part.id.value >> 24) - 48
+                    let ones = Int((part.id.value >> 16) & 0xff) - 48
                     if (0...9).contains(tens), (0...9).contains(ones),
                        let i = streams.firstIndex(where: { $0.track.trackNumber == UInt64(tens * 10 + ones) }) {
                         let tag = part.id.value & 0xffff
@@ -226,6 +261,11 @@ nonisolated final class AVIDemuxer: MediaDemuxer, @unchecked Sendable {
                         if (isVideo && (tag == 0x6463 || tag == 0x6462)) || (!isVideo && tag == 0x7762) {
                             guard packetCount < 2_000_000, part.payload.count <= 128 * 1024 * 1024 else { throw ReadError.indexLimit }
                             let align = streams[i].blockAlign
+                            if !isVideo && align == 0 {
+                                if !part.payload.isEmpty { streams[i].hasUnsupportedPackets = true }
+                                cursor = part.next
+                                continue
+                            }
                             guard isVideo || part.payload.count.isMultiple(of: align) else { throw ReadError.malformed }
                             let units = isVideo ? 1 : part.payload.count / align
                             if !part.payload.isEmpty {

@@ -89,7 +89,7 @@ struct ContentView: View {
             MetalVideoCanvasView(
                 renderer: engine.nativePipeline.renderer,
                 isPlaying: engine.isPlaying,
-                videoFrameRate: engine.metadata.frameRate > 0 ? engine.metadata.frameRate : 60.0,
+                videoFrameRate: engine.presentationFrameRate,
                 isDecoupledFullscreen: WindowManager.shared.isAnyFullscreen,
                 playbackPipeline: engine.nativePipeline
             ) {
@@ -181,6 +181,17 @@ struct ContentView: View {
         if engine.controlsVisible {
             VStack(spacing: 0) {
                 Spacer()
+                if let notice = engine.videoOnlyPlaybackNotice {
+                    Label("Playing without sound", systemImage: "speaker.slash")
+                        .font(.caption)
+                        .foregroundStyle(ShadcnTheme.foreground)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(ShadcnTheme.card, in: Capsule())
+                        .padding(.bottom, 8)
+                        .accessibilityLabel(Text(notice))
+                        .help(notice)
+                }
                 LiquidGlassHUD(engine: engine) { needsVisibility in
                     transportNeedsVisibility = needsVisibility
                     resetControlsTimer()
@@ -240,6 +251,11 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .foregroundStyle(ShadcnTheme.foregroundSecondary)
 
+                if engine.canRetryInterruptedRead {
+                    ShadcnButton("Retry Playback", icon: "arrow.clockwise", variant: .secondary, size: .sm) {
+                        engine.retryInterruptedRead()
+                    }
+                }
                 if fileOpenQueue.hasUpcoming {
                     ShadcnButton("Play Next File", icon: "forward.end", variant: .secondary, size: .sm) {
                         if !playNextFile() { returnToDashboard() }
@@ -404,6 +420,9 @@ struct ContentView: View {
                     NSCursor.setHiddenUntilMouseMoves(false)
                 }
             }
+        }
+        .onChange(of: engine.videoOnlyPlaybackNotice) { oldNotice, notice in
+            if oldNotice == nil, notice != nil { resetControlsTimer() }
         }
         .onChange(of: engine.activeInspectorSheet) { _, _ in resetControlsTimer() }
         .onChange(of: voiceOverEnabled) { _, _ in resetControlsTimer() }

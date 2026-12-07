@@ -134,6 +134,7 @@ public enum MP4DemuxerError: Error, CustomStringConvertible, Sendable {
     case noValidTracks
     case readFailed(offset: UInt64, expected: Int, actual: Int)
     case unexpectedEOF
+    case readLimitExceeded(Int)
 
     public var description: String {
         switch self {
@@ -153,6 +154,8 @@ public enum MP4DemuxerError: Error, CustomStringConvertible, Sendable {
             return "MP4Demuxer: Read failed at offset \(offset), expected \(expected) bytes, got \(actual)"
         case .unexpectedEOF:
             return "MP4Demuxer: Unexpected end of file"
+        case .readLimitExceeded(let bytes):
+            return "MP4Demuxer: A single read of \(bytes) bytes exceeds the supported limit"
         }
     }
 }
@@ -259,16 +262,18 @@ nonisolated private final class MP4TrackPlaybackState: @unchecked Sendable {
     let timescale: UInt32
     let samples: MP4SampleIndex
     let keyframeIndices: [Int] // 0-based indices of sync samples
+    let trailingAudioTrim: Double
     let canCoalescePCM: Bool
     static let packedPCMCodecs: Set<String> = ["IN32", "IN24", "IN16", "TWOS", "SOWT", "IF32", "FL32", "FL64", "LPCM", "RAW "]
     var cursor: Int = 0
 
     init(track: DemuxedTrack, timescale: UInt32, samples: MP4SampleIndex, keyframeIndices: [Int],
-         hasSingleSampleDescription: Bool) {
+         hasSingleSampleDescription: Bool, trailingAudioTrim: Double) {
         self.track = track
         self.timescale = timescale
         self.samples = samples
         self.keyframeIndices = keyframeIndices
+        self.trailingAudioTrim = trailingAudioTrim
         canCoalescePCM = track.isAudio && hasSingleSampleDescription
             && Self.packedPCMCodecs.contains(track.codecID.uppercased())
             && track.pcmFormatFlags & 0x20 == 0
@@ -525,8 +530,8 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             self.fileSize = 0
         }
 
-        // Use fallible reads on removable and network volumes so a lost mount
-        // reaches the feeder's error path instead of faulting a mapped page.
+        // Use the local mapping only to advise read-ahead. Parsing and packet
+        // delivery use owned data so file changes surface as read errors.
         let volume = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey])
         if self.fileSize > 0, volume?.volumeIsLocal == true, volume?.volumeIsInternal == true {
             self.mappedRegion = MappedFileRegion(fd: fd, size: self.fileSize)
@@ -583,7 +588,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
                 boxSize = fileSize - offset
             }
 
-            guard boxSize >= headerSize else {
+            guard boxSize >= headerSize, boxSize <= fileSize - offset else {
                 throw MP4DemuxerError.invalidBoxHeader(offset: offset)
             }
 
@@ -603,11 +608,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
                 break
             }
 
-            let (nextOffset, overflow) = offset.addingReportingOverflow(boxSize)
-            guard !overflow else {
-                throw MP4DemuxerError.invalidBoxHeader(offset: offset)
-            }
-            offset = nextOffset
+            offset += boxSize
         }
 
         guard foundMoov else {
@@ -683,7 +684,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             var maxTrackDur: Double = 0.0
             for state in trackPlaybackStates.values {
                 if let lastSample = state.samples.last {
-                    let sampleEnd = lastSample.ptsSeconds + lastSample.durationSeconds
+                    let sampleEnd = lastSample.ptsSeconds + lastSample.durationSeconds - state.trailingAudioTrim
                     if sampleEnd > maxTrackDur {
                         maxTrackDur = sampleEnd
                     }
@@ -715,29 +716,33 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         }
     }
 
-    private func supportsNativeEditList(_ payload: Data) -> Bool {
-        guard payload.count >= 8 else { return false }
+    private func nativeEdit(_ payload: Data) -> (mediaStart: Int64, movieDuration: UInt64)? {
+        guard payload.count >= 8 else { return nil }
         let count = payload.withUnsafeBytes {
             $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian
         }
-        if count == 0 { return true }
-        guard count == 1 else { return false }
+        if count == 0 { return (0, 0) }
+        guard count == 1 else { return nil }
         let version = payload[payload.startIndex]
         switch version {
         case 0:
-            guard payload.count >= 20 else { return false }
+            guard payload.count >= 20 else { return nil }
             return payload.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: 12, as: Int32.self).bigEndian >= 0 &&
-                    $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).bigEndian == 0x0001_0000
+                let start = $0.loadUnaligned(fromByteOffset: 12, as: Int32.self).bigEndian
+                let rate = $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).bigEndian
+                let duration = $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).bigEndian
+                return start >= 0 && rate == 0x0001_0000 ? (Int64(start), UInt64(duration)) : nil
             }
         case 1:
-            guard payload.count >= 28 else { return false }
+            guard payload.count >= 28 else { return nil }
             return payload.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: 16, as: Int64.self).bigEndian >= 0 &&
-                    $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self).bigEndian == 0x0001_0000
+                let start = $0.loadUnaligned(fromByteOffset: 16, as: Int64.self).bigEndian
+                let rate = $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self).bigEndian
+                let duration = $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).bigEndian
+                return start >= 0 && rate == 0x0001_0000 ? (start, duration) : nil
             }
         default:
-            return false
+            return nil
         }
     }
 
@@ -800,11 +805,16 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         let handlerType = FourCC(hdlrTypeVal)
         let trackType = mapHandlerToTrackType(handlerType)
 
+        var mediaStart: Int64 = 0
+        var editDuration: UInt64 = 0
         if trackType == .video || trackType == .audio,
            let edits = childBoxes.first(where: { $0.type == .edts }),
-           let list = parseBoxList(data: edits.payload).first(where: { $0.type == .elst }),
-           !supportsNativeEditList(list.payload) {
-            throw MP4DemuxerError.unsupportedPlaybackEdits
+           let list = parseBoxList(data: edits.payload).first(where: { $0.type == .elst }) {
+            guard let edit = nativeEdit(list.payload) else {
+                throw MP4DemuxerError.unsupportedPlaybackEdits
+            }
+            mediaStart = edit.mediaStart
+            editDuration = edit.movieDuration
         }
 
         // 5. Media Information Box (minf) -> Sample Table Box (stbl)
@@ -841,6 +851,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             && stscEntries.allSatisfy { $0.descIndex == 1 }
 
         let samples: MP4SampleIndex
+        var trailingAudioTrim = 0.0
         let keyframeIndices: [Int]
         if trackType == .audio, singleDescription,
            MP4TrackPlaybackState.packedPCMCodecs.contains(sampleDescription.codecID.uppercased()),
@@ -849,13 +860,26 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
            uniformSize > 0, timing.delta > 0 {
             // Invalid chunk offsets or coverage cannot be repaired by building
             // the same index one sample at a time.
-            guard let compact = compactPCMIndex(count: declaredSampleCount, size: uniformSize,
+            var pcmRange = 0..<declaredSampleCount
+            if mediaStart > 0 || editDuration > 0 {
+                let delta = Int64(timing.delta)
+                let leading = mediaStart / delta
+                let (durationTicks, overflow) = editDuration.multipliedReportingOverflow(by: UInt64(mediaTimescale))
+                guard mediaStart % delta == 0, leading < declaredSampleCount, !overflow,
+                      movieTimescale > 0 else { throw MP4DemuxerError.unsupportedPlaybackEdits }
+                let durationSamples = durationTicks / UInt64(movieTimescale) / UInt64(timing.delta)
+                let count = Int(min(durationSamples, UInt64(declaredSampleCount - Int(leading))))
+                guard count > 0 else { throw MP4DemuxerError.unsupportedPlaybackEdits }
+                pcmRange = Int(leading)..<(Int(leading) + count)
+            }
+            guard let compact = compactPCMIndex(count: declaredSampleCount, range: pcmRange, size: uniformSize,
                                                 duration: timing.delta, timescale: mediaTimescale,
                                                 stscEntries: stscEntries, chunkOffsets: chunkOffsets)
             else { return nil }
             samples = compact
             keyframeIndices = []
         } else {
+            if trackType == .audio, mediaStart > 0 { throw MP4DemuxerError.unsupportedPlaybackEdits }
             let expanded = buildSampleIndex(
                 totalSamples: min(declaredSampleCount, Self.maxExpandedSamples),
                 uniformSize: uniformSize,
@@ -865,10 +889,40 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
                 sttsEntries: sttsEntries,
                 cttsEntries: cttsEntries,
                 syncSamples: syncSamples,
-                timescale: mediaTimescale
+                timescale: mediaTimescale,
+                presentationOrigin: mediaStart
             )
-            samples = MP4SampleIndex(expanded: expanded)
-            keyframeIndices = expanded.filter { $0.isKeyframe }.map { $0.sampleIndex }
+            if mediaStart > 0, expanded.min(by: { $0.pts < $1.pts })?.pts != mediaStart {
+                throw MP4DemuxerError.unsupportedPlaybackEdits
+            }
+            var retained = expanded
+            if trackType == .audio, editDuration > 0, movieTimescale > 0 {
+                let editEnd = Double(editDuration) / Double(movieTimescale)
+                // Allow floating-point noise without treating a whole media
+                // sample as rounding error when both timescales are equal.
+                if let last = expanded.last, last.ptsSeconds + last.durationSeconds > editEnd + 1e-9 {
+                    guard cttsEntries.isEmpty else { throw MP4DemuxerError.unsupportedPlaybackEdits }
+                    let boundary = expanded.firstIndex(where: { $0.ptsSeconds >= editEnd - 1e-9 }) ?? expanded.count
+                    guard boundary > 0 else { throw MP4DemuxerError.unsupportedPlaybackEdits }
+                    let lastRetained = expanded[boundary - 1]
+                    let trim = lastRetained.ptsSeconds + lastRetained.durationSeconds - editEnd
+                    if trim > 1e-9 {
+                        // AAC-LC at a matching media timescale exposes 1024 PCM frames per access unit.
+                        guard singleDescription, sampleDescription.codecID.lowercased() == "mp4a",
+                              let configuration = sampleDescription.codecPrivate,
+                              configuration.count == 2, let first = configuration.first, first >> 3 == 2,
+                              let flags = configuration.last, flags & 0b111 == 0,
+                              sampleDescription.sampleRate == Double(mediaTimescale),
+                              lastRetained.duration == 1024 else {
+                            throw MP4DemuxerError.unsupportedPlaybackEdits
+                        }
+                        trailingAudioTrim = trim
+                    }
+                    retained.removeSubrange(boundary...)
+                }
+            }
+            samples = MP4SampleIndex(expanded: retained)
+            keyframeIndices = retained.filter { $0.isKeyframe }.map { $0.sampleIndex }
         }
         guard !samples.isEmpty else { return nil }
 
@@ -911,7 +965,8 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             timescale: mediaTimescale,
             samples: samples,
             keyframeIndices: keyframeIndices,
-            hasSingleSampleDescription: singleDescription
+            hasSingleSampleDescription: singleDescription,
+            trailingAudioTrim: trailingAudioTrim
         )
     }
 
@@ -1106,6 +1161,11 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
     private func parseCtts(box: (type: FourCC, payload: Data)?) -> [(count: UInt32, offset: Int64)] {
         guard let box = box, box.payload.count >= 8 else { return [] }
         let version = box.payload[0]
+        // QuickTime uses signed offsets even in version 0. ISO MP4 uses
+        // unsigned offsets in version 0 and signed offsets in version 1.
+        // Older MOV files can omit the file-type atom entirely.
+        let isUnbrandedMOV = majorBrand == .ftyp && fileURL?.pathExtension.lowercased() == "mov"
+        let signedOffsets = version != 0 || majorBrand == FourCC("qt  ") || isUnbrandedMOV
         let entryCount = Int(box.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian })
         var entries: [(count: UInt32, offset: Int64)] = []
         entries.reserveCapacity(min(entryCount, 16384))
@@ -1115,8 +1175,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             guard offset + 8 <= box.payload.count else { break }
             let c = box.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian }
             let rawOff: Int64
-            if version == 0 {
-                // Version 0 composition offsets are unsigned 32-bit values.
+            if !signedOffsets {
                 let unsignedVal = box.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self).bigEndian }
                 rawOff = Int64(unsignedVal)
             } else {
@@ -1226,7 +1285,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
     // MARK: - Sample Index Assembly
 
     private func compactPCMIndex(
-        count: Int, size: UInt32, duration: UInt32, timescale: UInt32,
+        count: Int, range: Range<Int>, size: UInt32, duration: UInt32, timescale: UInt32,
         stscEntries: [(firstChunk: UInt32, samplesPerChunk: UInt32, descIndex: UInt32)],
         chunkOffsets: [UInt64]
     ) -> MP4SampleIndex? {
@@ -1242,12 +1301,16 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             let chunkCount = min(count - sample, Int(stscEntries[mapping].samplesPerChunk))
             guard chunkCount > 0, offset <= fileSize,
                   UInt64(chunkCount) <= (fileSize - offset) / UInt64(size) else { return nil }
-            chunks.append(.init(firstSample: sample, offset: offset))
+            let firstIncluded = max(sample, range.lowerBound)
+            if firstIncluded < min(sample + chunkCount, range.upperBound) {
+                let trimmedOffset = offset + UInt64(firstIncluded - sample) * UInt64(size)
+                chunks.append(.init(firstSample: firstIncluded - range.lowerBound, offset: trimmedOffset))
+            }
             sample += chunkCount
             if sample == count { break }
         }
         guard sample == count else { return nil }
-        return MP4SampleIndex(chunks: chunks, count: count, sampleSize: size, duration: duration, timescale: timescale)
+        return MP4SampleIndex(chunks: chunks, count: range.count, sampleSize: size, duration: duration, timescale: timescale)
     }
 
     private func buildSampleIndex(
@@ -1259,7 +1322,8 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         sttsEntries: [(count: UInt32, delta: UInt32)],
         cttsEntries: [(count: UInt32, offset: Int64)],
         syncSamples: Set<Int>?,
-        timescale: UInt32
+        timescale: UInt32,
+        presentationOrigin: Int64
     ) -> [MP4Sample] {
         guard totalSamples > 0, !chunkOffsets.isEmpty, !stscEntries.isEmpty else { return [] }
 
@@ -1336,6 +1400,7 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
 
         // 4. Construct final sample records
         let tsDouble = Double(timescale > 0 ? timescale : 1000)
+        let origin = Double(presentationOrigin) / tsDouble
         var samples = [MP4Sample]()
         samples.reserveCapacity(resolvedSampleCount)
 
@@ -1355,8 +1420,8 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
                 dts: dts,
                 pts: pts,
                 duration: dur,
-                ptsSeconds: Double(pts) / tsDouble,
-                dtsSeconds: Double(dts) / tsDouble,
+                ptsSeconds: Double(pts) / tsDouble - origin,
+                dtsSeconds: Double(dts) / tsDouble - origin,
                 durationSeconds: Double(dur) / tsDouble,
                 isKeyframe: isKeyframe
             ))
@@ -1366,6 +1431,21 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
     }
 
     // MARK: - Streaming Zero-Copy Packet Extraction
+
+    // Frame inspection owns a separate demuxer and only reads its selected picture track.
+    func nextVideoPacket(trackNumber: UInt64) throws -> DemuxedPacket? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        guard let state = trackPlaybackStates[trackNumber], state.track.isVideo,
+              let sample = state.currentSample else { return nil }
+        return try readPacket(from: state, sample: sample)
+    }
+
+    func seekVideo(trackNumber: UInt64, to time: Double) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        _ = trackPlaybackStates[trackNumber]?.seek(to: time)
+    }
 
     public func nextPacket() throws -> DemuxedPacket? {
         ioLock.lock()
@@ -1389,6 +1469,10 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             return nil // End of file across all tracks
         }
 
+        return try readPacket(from: chosenTrack, sample: sample)
+    }
+
+    private func readPacket(from chosenTrack: MP4TrackPlaybackState, sample: MP4Sample) throws -> DemuxedPacket {
         // Race-to-sleep burst storage I/O optimization: advise next 16MB-32MB chunk into page cache
         if sample.fileOffset < lastBurstPrefetchOffset ||
            sample.fileOffset >= lastBurstPrefetchOffset + UInt64(Self.burstChunkSize) / 2 {
@@ -1404,6 +1488,8 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         } else {
             sampleCount = 1
         }
+        // Sample data can outlive the read in a decoder callback. A mapped
+        // slice can fault if another process truncates the movie meanwhile.
         let rawPayload = try readRawBytes(offset: sample.fileOffset, count: Int(sample.size) * sampleCount)
         chosenTrack.advance(by: sampleCount)
         var packetData = rawPayload
@@ -1418,14 +1504,17 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             }
         }
 
+        let trailingTrim = chosenTrack.cursor == chosenTrack.samples.count ? chosenTrack.trailingAudioTrim : 0
         return DemuxedPacket(
             trackNumber: chosenTrack.track.trackNumber,
             pts: sample.ptsSeconds,
             dts: sample.dtsSeconds,
-            duration: sample.durationSeconds * Double(sampleCount),
+            duration: sample.durationSeconds * Double(sampleCount) - trailingTrim,
             isKeyframe: sample.isKeyframe,
             data: packetData,
-            fileOffset: sample.fileOffset
+            fileOffset: sample.fileOffset,
+            trailingAudioTrim: trailingTrim,
+            hasExplicitDecodeTimestamp: true
         )
     }
 
@@ -1508,6 +1597,10 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
 
     private func readRawBytes(offset: UInt64, count: Int) throws -> Data {
         guard count > 0 else { return Data() }
+        guard count <= 64 * 1024 * 1024 else { throw MP4DemuxerError.readLimitExceeded(count) }
+        guard offset <= fileSize, UInt64(count) <= fileSize - offset else {
+            throw MP4DemuxerError.unexpectedEOF
+        }
 
         if count >= Self.burstChunkSize {
             adviseBurstPrefetch(offset: offset, length: count)
@@ -1522,17 +1615,6 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
             return inMemoryData.subdata(in: start..<end)
         }
 
-        // True hardware zero-copy slicing backed by mapped virtual memory
-        if let region = mappedRegion {
-            guard offset + UInt64(count) <= fileSize else {
-                throw MP4DemuxerError.unexpectedEOF
-            }
-            let ptr = region.pointer.advanced(by: Int(offset))
-            return Data(bytesNoCopy: ptr, count: count, deallocator: .custom { [region] _, _ in
-                _ = region
-            })
-        }
-
         guard fileDescriptor >= 0 else {
             throw MP4DemuxerError.fileOpenFailed("File descriptor is closed")
         }
@@ -1540,7 +1622,15 @@ nonisolated public final class MP4Demuxer: @unchecked Sendable, MediaDemuxer {
         var buffer = Data(count: count)
         let bytesRead = buffer.withUnsafeMutableBytes { ptr -> Int in
             guard let base = ptr.baseAddress else { return 0 }
-            return pread(fileDescriptor, base, count, off_t(offset))
+            var received = 0
+            while received < count {
+                let result = pread(fileDescriptor, base.advanced(by: received), count - received,
+                                   off_t(offset) + off_t(received))
+                if result < 0 && errno == EINTR { continue }
+                if result <= 0 { return received == 0 ? result : received }
+                received += result
+            }
+            return received
         }
 
         guard bytesRead == count else {
