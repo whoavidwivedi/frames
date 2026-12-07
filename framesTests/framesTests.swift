@@ -1341,6 +1341,60 @@ final class FramesTests: XCTestCase {
         return Data(header + element([0x18, 0x53, 0x80, 0x67], segment))
     }
 
+    func testLosslessFLACAndALACPlayThroughSystemRoute() async throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 27_648))
+        buffer.frameLength = 27_648
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for frame in 0..<Int(buffer.frameLength) {
+            samples[frame] = Float(sin(Double(frame) * 2 * .pi * 440 / 48_000)) * 0.25
+        }
+
+        for (ext, codec, label) in [
+            ("flac", kAudioFormatFLAC, "FLAC Lossless"),
+            ("m4a", kAudioFormatAppleLossless, "Apple Lossless (ALAC)")
+        ] {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            let engine = VideoPlayerEngine()
+            defer {
+                engine.unloadMedia()
+                try? FileManager.default.removeItem(at: url)
+            }
+            do {
+                let file = try AVAudioFile(forWriting: url, settings: [
+                    AVFormatIDKey: codec,
+                    AVSampleRateKey: 48_000,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderBitDepthHintKey: 24
+                ])
+                try file.write(from: buffer)
+            }
+
+            engine.loadMedia(from: url, autoPlay: false)
+            let readyDeadline = ContinuousClock.now + .seconds(5)
+            while (engine.player.currentItem?.status != .readyToPlay || engine.availableAudioTracks.isEmpty),
+                  engine.playbackError == nil, ContinuousClock.now < readyDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(engine.playbackError, ext)
+            XCTAssertTrue(engine.isAudioOnly, ext)
+            XCTAssertFalse(engine.isNativePipelineActive, ext)
+            XCTAssertNil(engine.nativePipeline.renderer, ext)
+            XCTAssertEqual(engine.selectedAudioTrack?.channelLayout, "Mono", ext)
+            XCTAssertEqual(engine.selectedAudioTrack?.formatDescription, label, ext)
+            XCTAssertEqual(engine.duration, 0.576, accuracy: 0.01, ext)
+
+            engine.play()
+            let endDeadline = ContinuousClock.now + .seconds(5)
+            while !engine.hasEnded, engine.playbackError == nil, ContinuousClock.now < endDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(engine.playbackError, ext)
+            XCTAssertTrue(engine.hasEnded, ext)
+        }
+    }
+
     func testAudioOnlyFileLoadsThroughSystemPlayer() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         let engine = VideoPlayerEngine()
