@@ -358,6 +358,22 @@ final class FramesTests: XCTestCase {
         XCTAssertTrue(restoredFinalFrame, "The system renderer did not restore the final frame after reveal (PTS \(String(describing: displayedPTS())), duration \(pipeline.duration), visible \(canvas.isVideoPresentationVisible))")
     }
 
+    func testStoppedFeederPacketQueueCannotWriteToReplacementFile() throws {
+        let fixture = try XCTUnwrap(resolveTestMediaURL())
+        let pipeline = PlaybackPipeline()
+        defer { pipeline.stop() }
+
+        XCTAssertTrue(pipeline.loadSync(url: fixture))
+        let retiredQueue = pipeline.packetChunkBuffer
+        pipeline.stopDeferringHeavyTeardown()
+        XCTAssertTrue(pipeline.loadSync(url: fixture))
+
+        let lateKeyframePTS = 1000.0
+        retiredQueue.recordGOP(keyframePTS: lateKeyframePTS, fileOffset: 100)
+        XCTAssertEqual(retiredQueue.findNearestGOP(before: lateKeyframePTS)?.keyframePTS, lateKeyframePTS)
+        XCTAssertNotEqual(pipeline.packetChunkBuffer.findNearestGOP(before: lateKeyframePTS)?.keyframePTS, lateKeyframePTS)
+    }
+
     func testLatestSeekWinsAfterRapidFileSwitch() async throws {
         let first = try XCTUnwrap(resolveTestMediaURL())
         let second = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")

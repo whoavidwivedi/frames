@@ -749,7 +749,7 @@ public final class PlaybackPipeline: ObservableObject {
     private var restorePreviewBudget: Task<Void, Never>?
     private var previewPowerConstrained = false
     private var scrubNeedsExactSeek = false
-    public let packetChunkBuffer = PacketChunkBuffer(maxCapacity: 256)
+    public private(set) var packetChunkBuffer = PacketChunkBuffer(maxCapacity: 256)
     private var lastReportedUIClock: Double = -1.0
     private var clockReportingTask: Task<Void, Never>?
     private var reportsVideoVisibility = false
@@ -1455,7 +1455,11 @@ public final class PlaybackPipeline: ObservableObject {
 
         frameQueue.removeAll()
         scrubCache.clear()
-        packetChunkBuffer.removeAll()
+        // A feeder may have passed its cancellation check before stop. Keep
+        // its remaining writes in the retired file's packet queue.
+        if subsystems.demuxer != nil {
+            packetChunkBuffer = PacketChunkBuffer(maxCapacity: 256)
+        }
         renderer?.clearFrame()
         currentTime = 0
         transition(to: .stopped)
