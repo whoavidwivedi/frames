@@ -270,7 +270,7 @@ nonisolated struct HiddenVideoPacketHistory {
     private static let packetLimit = 128
     private static let byteLimit = 8 * 1024 * 1024
 
-    private var ring: [DemuxedPacket?] = Array(repeating: nil, count: packetLimit)
+    private var ring: [DemuxedPacket?] = []
     private var head = 0
     private var count = 0
     private var bytes = 0
@@ -291,6 +291,9 @@ nonisolated struct HiddenVideoPacketHistory {
         }
 
         guard count > 0 || packet.isKeyframe else { return }
+        if ring.isEmpty {
+            ring = Array(repeating: nil, count: Self.packetLimit)
+        }
         ring[index(at: count)] = packet
         count += 1
         bytes += packetBytes
