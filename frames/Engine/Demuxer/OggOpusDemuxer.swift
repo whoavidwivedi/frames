@@ -4,6 +4,14 @@ import Foundation
 nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
     let fileSize: UInt64
     let duration: Double
+    struct Comments {
+        var title: String?
+        var language: String?
+        var artist: String?
+        var album: String?
+    }
+
+    let comments: Comments
     let audioTracks: [DemuxedTrack]
     let videoTracks: [DemuxedTrack] = []
     let subtitleTracks: [DemuxedTrack] = []
@@ -153,7 +161,7 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
 
         var offset = identification.end
         var sequence: UInt32 = 1
-        let comments: (title: String?, language: String?)
+        let comments: Comments
         while true {
             let page = try Self.readPage(source, offset: offset, fileSize: length)
             guard page.serial == serial, page.sequence == sequence, !page.isBeginning, !page.isEnd else {
@@ -214,6 +222,7 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
         self.firstAudio = first
         self.cursor = first
         self.latestAnchor = first
+        self.comments = comments
         self.audioTracks = [DemuxedTrack(
             trackNumber: 1, trackUID: UInt64(serial), type: .audio, codecID: "A_OPUS",
             codecPrivate: head[0], sampleRate: Self.sampleRate, channels: channels,
@@ -312,7 +321,7 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
         assembly = PacketAssembly()
     }
 
-    private static func readTrackComments(_ data: Data) throws -> (title: String?, language: String?) {
+    static func readTrackComments(_ data: Data) throws -> Comments {
         guard data.count >= 16, data.prefix(8) == Data("OpusTags".utf8) else { throw OggOpusError.header }
         let vendorSize = Int(littleEndian(data, start: 8, count: 4))
         guard vendorSize <= data.count - 16 else { throw OggOpusError.header }
@@ -320,8 +329,7 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
         let commentCount = Int(littleEndian(data, start: cursor, count: 4))
         cursor += 4
         guard commentCount <= (data.count - cursor) / 4 else { throw OggOpusError.header }
-        var title: String?
-        var language: String?
+        var comments = Comments()
         for _ in 0..<commentCount {
             guard data.count - cursor >= 4 else { throw OggOpusError.header }
             let size = Int(littleEndian(data, start: cursor, count: 4))
@@ -329,18 +337,20 @@ nonisolated final class OggOpusDemuxer: MediaDemuxer, @unchecked Sendable {
             guard size <= data.count - cursor else { throw OggOpusError.header }
             let end = cursor + size
             defer { cursor = end }
-            guard size <= 4_096, title == nil || language == nil,
+            guard size <= 4_096,
                   let field = String(bytes: data[cursor..<end], encoding: .utf8),
                   let separator = field.firstIndex(of: "=") else { continue }
             let value = field[field.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else { continue }
             switch field[..<separator].uppercased() {
-            case "TITLE" where title == nil: title = value
-            case "LANGUAGE" where language == nil: language = value
+            case "TITLE" where comments.title == nil: comments.title = value
+            case "LANGUAGE" where comments.language == nil: comments.language = value
+            case "ARTIST" where comments.artist == nil: comments.artist = value
+            case "ALBUM" where comments.album == nil: comments.album = value
             default: break
             }
         }
-        return (title, language)
+        return comments
     }
 
     private static func packetFrames(_ packet: Data) throws -> UInt64 {

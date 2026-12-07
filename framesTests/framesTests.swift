@@ -1242,6 +1242,27 @@ final class FramesTests: XCTestCase {
         XCTAssertEqual(recovered.pts, Double(delivered) * 0.02, accuracy: 0.000_001)
     }
 
+    func testOggOpusMusicComments() throws {
+        let fields = ["TiTlE=Song", "LANGUAGE=en", "artist= Performer ", "ARTIST=Ignored", "album=Record"]
+        var tags = Data("OpusTags".utf8)
+        func appendLength(_ size: Int) {
+            withUnsafeBytes(of: UInt32(size).littleEndian) { tags.append(contentsOf: $0) }
+        }
+        appendLength(0)
+        appendLength(fields.count)
+        for field in fields {
+            appendLength(field.utf8.count)
+            tags.append(contentsOf: field.utf8)
+        }
+        let comments = try OggOpusDemuxer.readTrackComments(tags)
+        XCTAssertEqual(comments.title, "Song")
+        XCTAssertEqual(comments.language, "en")
+        XCTAssertEqual(comments.artist, "Performer")
+        XCTAssertEqual(comments.album, "Record")
+        tags.removeLast()
+        XCTAssertThrowsError(try OggOpusDemuxer.readTrackComments(tags))
+    }
+
     func testOggOpusNativeOpenAndPlaybackThroughEOF() async throws {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/opus-impulse.opus")

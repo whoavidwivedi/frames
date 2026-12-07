@@ -1247,9 +1247,10 @@ public final class VideoPlayerEngine {
             if isAudioOnly, let selectedAudioTrack {
                 metadata.codec = selectedAudioTrack.formatDescription
                 metadata.decoderImplementationName = "Core Audio"
-                if containerType == .ogg,
-                   let title = nativePipeline.demuxedAudioTracks.first?.name {
-                    metadata.title = title
+                if let ogg = nativePipeline.demuxer as? OggOpusDemuxer {
+                    let tags = ogg.comments
+                    if let title = tags.title { metadata.title = title }
+                    audioNowPlayingMetadata = AudioNowPlayingMetadata(title: tags.title, artist: tags.artist, album: tags.album)
                 }
             }
 
