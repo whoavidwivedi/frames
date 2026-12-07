@@ -30,6 +30,7 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
     private var fileDescriptor: Int32 = -1
     public let fileSize: UInt64
 
+    private(set) var segmentTitle: String?
     public private(set) var docType: String = ""
     public private(set) var duration: Double = 0.0
     public private(set) var timestampScale: UInt64 = 1_000_000 // Default 1ms in nanoseconds
@@ -475,6 +476,11 @@ nonisolated public final class MatroskaDemuxer: @unchecked Sendable, MediaDemuxe
                     if let d = EBMLVint.parseFloat(from: raw, offset: cursor, length: elemLen) {
                         // Duration in EBML is in timestampScale units
                         self.duration = (d * Double(timestampScale)) / 1_000_000_000.0
+                    }
+                case EBMLID.title.rawValue where segmentTitle == nil && elemLen <= 4096:
+                    if let value = String(bytes: raw[cursor..<(cursor + elemLen)], encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                        segmentTitle = value
                     }
                 default:
                     break

@@ -685,6 +685,7 @@ final class FramesTests: XCTestCase {
         XCTAssertNil(engine.playbackError)
         XCTAssertTrue(engine.isNativePipelineActive)
         XCTAssertTrue(engine.isAudioOnly)
+        XCTAssertEqual(engine.audioNowPlayingMetadata.title, "Matroska Track")
         XCTAssertNil(engine.player.currentItem)
         XCTAssertNil(engine.nativePipeline.renderer)
         XCTAssertFalse(engine.isPlaying)
@@ -1309,6 +1310,7 @@ final class FramesTests: XCTestCase {
         ])
         let appName = Array("FramesTests".utf8)
         let info = element([0x15, 0x49, 0xA9, 0x66],
+                           element([0x7B, 0xA9], Array(" Matroska Track ".utf8)) +
                            element([0x44, 0x89], float64(600)) +
                            element([0x4D, 0x80], appName) + element([0x57, 0x41], appName))
         let audio = element([0xE1], element([0xB5], float64(48_000)) + [

@@ -1251,6 +1251,8 @@ public final class VideoPlayerEngine {
                     let tags = ogg.comments
                     if let title = tags.title { metadata.title = title }
                     audioNowPlayingMetadata = AudioNowPlayingMetadata(title: tags.title, artist: tags.artist, album: tags.album)
+                } else if let matroska = nativePipeline.demuxer as? MatroskaDemuxer, let title = matroska.segmentTitle {
+                    audioNowPlayingMetadata = AudioNowPlayingMetadata(title: title)
                 }
             }
 
